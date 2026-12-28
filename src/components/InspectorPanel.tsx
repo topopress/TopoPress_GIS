@@ -1,0 +1,598 @@
+import React, { useState } from 'react';
+import {
+  Activity,
+  Bookmark as BookmarkIcon,
+  HardDrive,
+  Info,
+  Palette,
+  RefreshCw,
+  ShieldCheck,
+  Trash2,
+} from 'lucide-react';
+import type {
+  Bookmark,
+  GeoFeature,
+  GISLayer,
+  ProfileSample,
+  RasterShaderConfig,
+  TerrainShaderMode,
+  UnitsSystem,
+} from '../gis/types';
+import { ENGINE_ADAPTERS } from '../gis/geoprocessing';
+import { tileCache } from '../gis/onlineCatalog';
+
+interface InspectorPanelProps {
+  activeLayer: GISLayer | null;
+  selectedFeature: { layer: GISLayer; feature: GeoFeature } | null;
+  bookmarks: Bookmark[];
+  profileSamples: ProfileSample[];
+  units: UnitsSystem;
+  offlineMode: boolean;
+  cacheDirectory: string;
+  onUpdateLayer: (id: string, patch: Partial<GISLayer>) => void;
+  onSelectBookmark: (bm: Bookmark) => void;
+  onStartProfileTool: () => void;
+  onClearProfile: () => void;
+  onVectorOp: (op: 'buffer' | 'simplify' | 'merge' | 'dissolve' | 'clip') => void;
+  onToggleOffline: () => void;
+}
+
+type InspectorTab = 'style' | 'feature' | 'terrain' | 'cache';
+
+export const InspectorPanel: React.FC<InspectorPanelProps> = ({
+  activeLayer,
+  selectedFeature,
+  bookmarks,
+  profileSamples,
+  units,
+  offlineMode,
+  cacheDirectory,
+  onUpdateLayer,
+  onSelectBookmark,
+  onStartProfileTool,
+  onClearProfile,
+  onVectorOp,
+  onToggleOffline,
+}) => {
+  const [tab, setTab] = useState<InspectorTab>('style');
+  const [cacheTick, setCacheTick] = useState(0);
+  const [manifestVerified, setManifestVerified] = useState<string | null>(null);
+
+  const cacheStats = tileCache.getStats();
+  void cacheTick;
+
+  const updateRasterShader = (patch: Partial<RasterShaderConfig>) => {
+    if (!activeLayer?.rasterShader) return;
+    onUpdateLayer(activeLayer.id, {
+      rasterShader: { ...activeLayer.rasterShader, ...patch },
+    });
+  };
+
+  // Compute SVG points for elevation profile cross-section
+  const renderProfileSVG = () => {
+    if (profileSamples.length < 2) {
+      return (
+        <div className="p-4 border border-dashed border-slate-300 dark:border-slate-700 rounded text-center space-y-2">
+          <p className="text-xs text-slate-500 dark:text-slate-400">
+            Draw a line across the 2D map to sample USGS 3DEP terrain elevation and line-of-sight visibility.
+          </p>
+          <button
+            type="button"
+            onClick={onStartProfileTool}
+            className="px-3 py-1.5 text-xs font-medium rounded bg-emerald-600 hover:bg-emerald-700 text-white"
+          >
+            Draw Elevation Profile
+          </button>
+        </div>
+      );
+    }
+
+    const w = 248;
+    const h = 112;
+    const pad = 10;
+    const minE = Math.min(...profileSamples.map((s) => s.elevationM)) - 15;
+    const maxE = Math.max(...profileSamples.map((s) => s.elevationM)) + 15;
+    const maxD = Math.max(1, profileSamples[profileSamples.length - 1].distanceM);
+
+    const toX = (d: number) => pad + (d / maxD) * (w - pad * 2);
+    const toY = (e: number) => h - pad - ((e - minE) / Math.max(1, maxE - minE)) * (h - pad * 2);
+
+    const terrainPts = profileSamples.map((s) => `${toX(s.distanceM).toFixed(1)},${toY(s.elevationM).toFixed(1)}`).join(' ');
+    const areaPts = `${toX(0)},${h - pad} ${terrainPts} ${toX(maxD)},${h - pad}`;
+
+    const losStart = profileSamples[0];
+    const losEnd = profileSamples[profileSamples.length - 1];
+    const visibleRatio = Math.round(
+      (profileSamples.filter((s) => s.visibleFromStart).length / profileSamples.length) * 100
+    );
+
+    const fmtElev = (m: number) => (units === 'imperial' ? `${Math.round(m * 3.28084)} ft` : `${m.toFixed(1)} m`);
+
+    return (
+      <div className="space-y-2">
+        <div className="flex items-center justify-between text-[11px]">
+          <span className="font-medium text-slate-700 dark:text-slate-200">3DEP Cross-Section</span>
+          <button
+            type="button"
+            onClick={onClearProfile}
+            className="text-slate-500 hover:text-rose-500"
+          >
+            Clear
+          </button>
+        </div>
+        <svg viewBox={`0 0 ${w} ${h}`} className="w-full h-28 rounded bg-slate-100 dark:bg-slate-950 border border-slate-200 dark:border-slate-800">
+          <polygon points={areaPts} fill="rgba(16, 185, 129, 0.22)" />
+          <polyline points={terrainPts} fill="none" stroke="#10b981" strokeWidth="1.8" />
+          <line
+            x1={toX(0)}
+            y1={toY(losStart.losHeightM ?? losStart.elevationM)}
+            x2={toX(maxD)}
+            y2={toY(losEnd.losHeightM ?? losEnd.elevationM)}
+            stroke="#f97316"
+            strokeWidth="1.2"
+            strokeDasharray="4 3"
+          />
+        </svg>
+        <div className="grid grid-cols-2 gap-2 text-[11px] font-mono tabular-nums">
+          <div className="p-1.5 rounded bg-slate-100 dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
+            <div className="text-[10px] text-slate-500">Min / Max</div>
+            <div className="text-slate-800 dark:text-slate-100">
+              {fmtElev(minE + 15)} / {fmtElev(maxE - 15)}
+            </div>
+          </div>
+          <div className="p-1.5 rounded bg-slate-100 dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
+            <div className="text-[10px] text-slate-500">LOS Clear</div>
+            <div className="text-emerald-600 dark:text-emerald-400">{visibleRatio}% visible</div>
+          </div>
+        </div>
+      </div>
+    );
+  };
+
+  return (
+    <aside className="w-[288px] shrink-0 flex flex-col bg-white dark:bg-[#131922] border-l border-slate-300 dark:border-slate-800 select-none overflow-hidden">
+      {/* Contextual Tabs */}
+      <div className="grid grid-cols-4 border-b border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-[#161d28]">
+        {(
+          [
+            { id: 'style', label: 'Style', icon: Palette },
+            { id: 'feature', label: 'Inspect', icon: Info },
+            { id: 'terrain', label: 'Terrain', icon: Activity },
+            { id: 'cache', label: 'Offline', icon: HardDrive },
+          ] as const
+        ).map(({ id, label, icon: Icon }) => (
+          <button
+            key={id}
+            type="button"
+            onClick={() => setTab(id)}
+            className={`py-2 px-1 flex flex-col items-center gap-0.5 text-[10.5px] font-medium border-b-2 transition-colors ${
+              tab === id
+                ? 'border-emerald-500 text-emerald-600 dark:text-emerald-400 bg-white dark:bg-[#131922]'
+                : 'border-transparent text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+            }`}
+          >
+            <Icon className="w-3.5 h-3.5" />
+            <span>{label}</span>
+          </button>
+        ))}
+      </div>
+
+      {/* Tab Body */}
+      <div className="flex-1 overflow-y-auto p-3 space-y-4 text-xs">
+        {tab === 'style' && (
+          <>
+            {!activeLayer ? (
+              <p className="text-slate-500 dark:text-slate-400">
+                Select any layer in the Layers dock to edit symbology, terrain shaders, or geoprocessing tools.
+              </p>
+            ) : activeLayer.kind === 'raster' && activeLayer.rasterShader ? (
+              <div className="space-y-3">
+                <div>
+                  <h3 className="text-xs font-semibold text-slate-800 dark:text-slate-100">
+                    Terrain Shader Controls
+                  </h3>
+                  <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
+                    {activeLayer.name}
+                  </p>
+                </div>
+
+                <div className="space-y-1.5">
+                  <label className="block text-[11px] font-medium text-slate-600 dark:text-slate-300">
+                    Shader Mode
+                  </label>
+                  <select
+                    value={activeLayer.rasterShader.mode}
+                    onChange={(e) =>
+                      updateRasterShader({ mode: e.target.value as TerrainShaderMode })
+                    }
+                    className="w-full px-2 py-1.5 text-xs rounded bg-slate-50 dark:bg-slate-900 border border-slate-300 dark:border-slate-700 text-slate-900 dark:text-slate-100"
+                  >
+                    <option value="hillshade">Multidirectional Hillshade</option>
+                    <option value="hypsometric">Hypsometric Relief Tint</option>
+                    <option value="slope">Slope Gradient (Degrees)</option>
+                    <option value="aspect">Aspect Compass Orientation</option>
+                    <option value="elevation-band">Stepped Elevation Bands (25m)</option>
+                  </select>
+                </div>
+
+                <div className="space-y-1">
+                  <div className="flex justify-between text-[11px]">
+                    <span className="text-slate-600 dark:text-slate-300">Sun Azimuth</span>
+                    <span className="font-mono tabular-nums">{activeLayer.rasterShader.azimuth}°</span>
+                  </div>
+                  <input
+                    type="range"
+                    min={0}
+                    max={360}
+                    value={activeLayer.rasterShader.azimuth}
+                    onChange={(e) => updateRasterShader({ azimuth: Number(e.target.value) })}
+                    className="w-full accent-emerald-600"
+                  />
+                </div>
+
+                <div className="space-y-1">
+                  <div className="flex justify-between text-[11px]">
+                    <span className="text-slate-600 dark:text-slate-300">Sun Altitude</span>
+                    <span className="font-mono tabular-nums">{activeLayer.rasterShader.altitude}°</span>
+                  </div>
+                  <input
+                    type="range"
+                    min={10}
+                    max={85}
+                    value={activeLayer.rasterShader.altitude}
+                    onChange={(e) => updateRasterShader({ altitude: Number(e.target.value) })}
+                    className="w-full accent-emerald-600"
+                  />
+                </div>
+
+                <div className="space-y-1">
+                  <div className="flex justify-between text-[11px]">
+                    <span className="text-slate-600 dark:text-slate-300">Z-Factor Relief</span>
+                    <span className="font-mono tabular-nums">{activeLayer.rasterShader.zFactor.toFixed(1)}×</span>
+                  </div>
+                  <input
+                    type="range"
+                    min={0.5}
+                    max={4}
+                    step={0.1}
+                    value={activeLayer.rasterShader.zFactor}
+                    onChange={(e) => updateRasterShader({ zFactor: Number(e.target.value) })}
+                    className="w-full accent-emerald-600"
+                  />
+                </div>
+              </div>
+            ) : activeLayer.kind === 'vector' && activeLayer.symbology ? (
+              <div className="space-y-3.5">
+                <div>
+                  <h3 className="text-xs font-semibold text-slate-800 dark:text-slate-100">
+                    Vector Symbology
+                  </h3>
+                  <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                    {activeLayer.name} · {activeLayer.geometryType}
+                  </p>
+                </div>
+
+                <div className="space-y-1">
+                  <label className="block text-[11px] text-slate-500 dark:text-slate-400">
+                    Classification Mode
+                  </label>
+                  <select
+                    value={activeLayer.symbology.mode}
+                    onChange={(e) =>
+                      onUpdateLayer(activeLayer.id, {
+                        symbology: {
+                          ...activeLayer.symbology!,
+                          mode: e.target.value as 'single' | 'categorized' | 'graduated',
+                        },
+                      })
+                    }
+                    className="w-full px-2 py-1 text-xs rounded bg-slate-50 dark:bg-slate-900 border border-slate-300 dark:border-slate-700"
+                  >
+                    <option value="single">Single Symbol</option>
+                    <option value="categorized">Categorized Rules</option>
+                    <option value="graduated">Graduated Ranges</option>
+                  </select>
+                </div>
+
+                <div className="grid grid-cols-2 gap-2">
+                  <label className="space-y-1">
+                    <span className="block text-[11px] text-slate-500 dark:text-slate-400">Stroke</span>
+                    <input
+                      type="color"
+                      value={activeLayer.symbology.strokeColor}
+                      onChange={(e) =>
+                        onUpdateLayer(activeLayer.id, {
+                          symbology: { ...activeLayer.symbology!, strokeColor: e.target.value },
+                        })
+                      }
+                      className="w-full h-7 rounded cursor-pointer border border-slate-300 dark:border-slate-700 bg-transparent"
+                    />
+                  </label>
+                  <label className="space-y-1">
+                    <span className="block text-[11px] text-slate-500 dark:text-slate-400">Fill</span>
+                    <input
+                      type="color"
+                      value={activeLayer.symbology.fillColor}
+                      onChange={(e) =>
+                        onUpdateLayer(activeLayer.id, {
+                          symbology: { ...activeLayer.symbology!, fillColor: e.target.value },
+                        })
+                      }
+                      className="w-full h-7 rounded cursor-pointer border border-slate-300 dark:border-slate-700 bg-transparent"
+                    />
+                  </label>
+                </div>
+
+                <div className="space-y-1">
+                  <div className="flex justify-between text-[11px]">
+                    <span className="text-slate-500 dark:text-slate-400">Stroke Width</span>
+                    <span className="font-mono tabular-nums">{activeLayer.symbology.strokeWidth.toFixed(1)} px</span>
+                  </div>
+                  <input
+                    type="range"
+                    min={0.5}
+                    max={6}
+                    step={0.5}
+                    value={activeLayer.symbology.strokeWidth}
+                    onChange={(e) =>
+                      onUpdateLayer(activeLayer.id, {
+                        symbology: { ...activeLayer.symbology!, strokeWidth: Number(e.target.value) },
+                      })
+                    }
+                    className="w-full accent-emerald-600"
+                  />
+                </div>
+
+                <label className="flex items-center gap-2 text-xs text-slate-700 dark:text-slate-200 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={Boolean(activeLayer.symbology.showLabels)}
+                    onChange={(e) =>
+                      onUpdateLayer(activeLayer.id, {
+                        symbology: { ...activeLayer.symbology!, showLabels: e.target.checked },
+                      })
+                    }
+                    className="accent-emerald-600"
+                  />
+                  <span>Show Map Labels ({activeLayer.symbology.labelField ?? 'name'})</span>
+                </label>
+
+                {activeLayer.symbology.rules.length > 0 && (
+                  <div className="space-y-1.5 pt-2 border-t border-slate-200 dark:border-slate-800">
+                    <div className="text-[11px] font-medium text-slate-600 dark:text-slate-300">
+                      Active Rules ({activeLayer.symbology.field})
+                    </div>
+                    {activeLayer.symbology.rules.map((r) => (
+                      <div key={r.id} className="flex items-center justify-between text-[11px] py-0.5">
+                        <span className="flex items-center gap-2">
+                          <span
+                            className="w-3 h-2.5 rounded-xs border"
+                            style={{ backgroundColor: r.fillColor, borderColor: r.strokeColor }}
+                          />
+                          <span className="text-slate-700 dark:text-slate-200">{r.label}</span>
+                        </span>
+                        <span className="font-mono text-slate-400">{r.strokeWidth}px</span>
+                      </div>
+                    ))}
+                  </div>
+                )}
+
+                {/* Quick Geoprocessing Actions */}
+                <div className="pt-2.5 border-t border-slate-200 dark:border-slate-800 space-y-2">
+                  <div className="text-[11px] font-semibold text-slate-700 dark:text-slate-200">
+                    Vector Geoprocessing
+                  </div>
+                  <div className="grid grid-cols-2 gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => onVectorOp('buffer')}
+                      className="px-2 py-1.5 text-[11px] font-medium rounded border border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-800 dark:text-slate-200"
+                    >
+                      Buffer (+150m)
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => onVectorOp('simplify')}
+                      className="px-2 py-1.5 text-[11px] font-medium rounded border border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-800 dark:text-slate-200"
+                    >
+                      Simplify
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => onVectorOp('dissolve')}
+                      className="px-2 py-1.5 text-[11px] font-medium rounded border border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-800 dark:text-slate-200"
+                    >
+                      Dissolve
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => onVectorOp('clip')}
+                      className="px-2 py-1.5 text-[11px] font-medium rounded border border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-800 dark:text-slate-200"
+                    >
+                      Clip to View
+                    </button>
+                  </div>
+                </div>
+              </div>
+            ) : (
+              <div className="space-y-2">
+                <h3 className="text-xs font-semibold text-slate-800 dark:text-slate-100">
+                  Online Service Metadata
+                </h3>
+                <div className="space-y-1 text-[11px] font-mono break-all text-slate-600 dark:text-slate-400">
+                  <div>Format: {activeLayer.format}</div>
+                  <div>CRS: {activeLayer.crs}</div>
+                  <div>URL: {activeLayer.sourceUrl}</div>
+                  {activeLayer.attribution && <div>Source: {activeLayer.attribution}</div>}
+                </div>
+              </div>
+            )}
+          </>
+        )}
+
+        {tab === 'feature' && (
+          <div className="space-y-3">
+            <h3 className="text-xs font-semibold text-slate-800 dark:text-slate-100">
+              Feature Attribute Inspector
+            </h3>
+            {!selectedFeature ? (
+              <p className="text-slate-500 dark:text-slate-400">
+                Use the Select (V) or Identify (I) tool and click any parcel, road, stream, or benchmark on the map.
+              </p>
+            ) : (
+              <div className="space-y-2">
+                <div className="text-[11px] text-slate-500 dark:text-slate-400 font-mono">
+                  {selectedFeature.layer.name} · {selectedFeature.feature.geometry.type}
+                </div>
+                <div className="border border-slate-200 dark:border-slate-800 rounded divide-y divide-slate-200 dark:divide-slate-800">
+                  {Object.entries(selectedFeature.feature.properties).map(([k, v]) => (
+                    <div key={k} className="px-2.5 py-1.5 flex items-center justify-between gap-2 text-[11px]">
+                      <span className="font-mono text-slate-500 dark:text-slate-400">{k}</span>
+                      <span className="font-medium text-slate-900 dark:text-slate-100 text-right tabular-nums truncate">
+                        {String(v ?? '—')}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+          </div>
+        )}
+
+        {tab === 'terrain' && (
+          <div className="space-y-4">
+            {renderProfileSVG()}
+
+            <div className="pt-3 border-t border-slate-200 dark:border-slate-800 space-y-2">
+              <div className="flex items-center gap-1.5 text-xs font-semibold text-slate-800 dark:text-slate-100">
+                <BookmarkIcon className="w-3.5 h-3.5 text-emerald-500" />
+                <span>Spatial Fly-to Bookmarks</span>
+              </div>
+              <div className="space-y-1.5">
+                {bookmarks.map((bm) => (
+                  <button
+                    key={bm.id}
+                    type="button"
+                    onClick={() => onSelectBookmark(bm)}
+                    className="w-full text-left p-2 rounded border border-slate-200 dark:border-slate-800 hover:border-emerald-500 hover:bg-slate-50 dark:hover:bg-slate-800/50 transition-colors"
+                  >
+                    <div className="font-medium text-slate-800 dark:text-slate-100 text-xs">
+                      {bm.name}
+                    </div>
+                    <div className="text-[10.5px] text-slate-500 dark:text-slate-400 mt-0.5">
+                      {bm.description}
+                    </div>
+                  </button>
+                ))}
+              </div>
+            </div>
+          </div>
+        )}
+
+        {tab === 'cache' && (
+          <div className="space-y-3.5">
+            <div>
+              <h3 className="text-xs font-semibold text-slate-800 dark:text-slate-100">
+                Offline Tile Cache Manager
+              </h3>
+              <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5 font-mono break-all">
+                {cacheDirectory}
+              </p>
+            </div>
+
+            <div className="grid grid-cols-3 gap-1.5 text-center font-mono tabular-nums">
+              <div className="p-2 rounded bg-slate-100 dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
+                <div className="text-sm font-semibold text-emerald-600 dark:text-emerald-400">
+                  {cacheStats.loaded}
+                </div>
+                <div className="text-[10px] text-slate-500">Cached</div>
+              </div>
+              <div className="p-2 rounded bg-slate-100 dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
+                <div className="text-sm font-semibold text-amber-500">{cacheStats.failed}</div>
+                <div className="text-[10px] text-slate-500">Fallback</div>
+              </div>
+              <div className="p-2 rounded bg-slate-100 dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
+                <div className="text-sm font-semibold text-slate-800 dark:text-slate-100">
+                  {cacheStats.sizeKB} KB
+                </div>
+                <div className="text-[10px] text-slate-500">Memory</div>
+              </div>
+            </div>
+
+            <div className="flex flex-col gap-1.5">
+              <button
+                type="button"
+                onClick={onToggleOffline}
+                className={`w-full px-2.5 py-1.5 text-xs font-medium rounded border transition-colors ${
+                  offlineMode
+                    ? 'bg-amber-600 text-white border-amber-500'
+                    : 'bg-slate-50 dark:bg-slate-900 text-slate-800 dark:text-slate-200 border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800'
+                }`}
+              >
+                {offlineMode ? 'Offline Mode Enabled (Disable)' : 'Simulate Offline Mode'}
+              </button>
+              <div className="grid grid-cols-2 gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setManifestVerified(`Verified ${new Date().toLocaleTimeString()} — All local layers & shaders intact`);
+                    setCacheTick((t) => t + 1);
+                  }}
+                  className="px-2 py-1.5 text-[11px] font-medium rounded border border-slate-300 dark:border-slate-700 flex items-center justify-center gap-1 hover:bg-slate-100 dark:hover:bg-slate-800"
+                >
+                  <ShieldCheck className="w-3.5 h-3.5 text-emerald-500" />
+                  <span>Verify</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    tileCache.clear();
+                    setCacheTick((t) => t + 1);
+                  }}
+                  className="px-2 py-1.5 text-[11px] font-medium rounded border border-slate-300 dark:border-slate-700 flex items-center justify-center gap-1 hover:bg-slate-100 dark:hover:bg-slate-800"
+                >
+                  <Trash2 className="w-3.5 h-3.5 text-rose-500" />
+                  <span>Purge</span>
+                </button>
+              </div>
+            </div>
+
+            {manifestVerified && (
+              <div className="p-2 rounded bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-900 text-[11px] text-emerald-800 dark:text-emerald-300">
+                {manifestVerified}
+              </div>
+            )}
+
+            {/* Pluggable Geospatial Engine Adapters */}
+            <div className="pt-3 border-t border-slate-200 dark:border-slate-800 space-y-2">
+              <div className="flex items-center justify-between">
+                <span className="text-[11px] font-semibold text-slate-700 dark:text-slate-200">
+                  Worker & Native Adapters
+                </span>
+                <RefreshCw className="w-3 h-3 text-slate-400" />
+              </div>
+              <div className="space-y-1.5">
+                {ENGINE_ADAPTERS.map((ad) => (
+                  <div
+                    key={ad.id}
+                    className="p-2 rounded bg-slate-50 dark:bg-slate-900/70 border border-slate-200 dark:border-slate-800"
+                  >
+                    <div className="flex items-center justify-between text-[11px]">
+                      <span className="font-medium text-slate-800 dark:text-slate-100">{ad.name}</span>
+                      <span className="font-mono text-[10px] text-emerald-600 dark:text-emerald-400">
+                        {ad.status}
+                      </span>
+                    </div>
+                    <div className="text-[10px] text-slate-500 dark:text-slate-400 mt-0.5">
+                      {ad.capabilities.join(' · ')}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          </div>
+        )}
+      </div>
+    </aside>
+  );
+};

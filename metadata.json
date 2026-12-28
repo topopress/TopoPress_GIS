@@ -1,0 +1,6 @@
+{
+  "name": "TopoPress GIS",
+  "description": "Cross-platform desktop GIS workstation modeled after QGIS and Global Mapper with 2D/3D terrain visualization, USGS 3DEP contour generation, print layout composer, and a GitHub Pages Dropbox web viewer.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

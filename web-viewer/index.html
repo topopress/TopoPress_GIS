@@ -1,0 +1,384 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>TopoPress Web Viewer — GitHub Pages Dropbox GIS Viewer</title>
+    <link
+      rel="stylesheet"
+      href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"
+      crossorigin=""
+    />
+    <script
+      src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"
+      crossorigin=""
+    ></script>
+    <style>
+      :root {
+        --bg: #0f141c;
+        --surface: #151d28;
+        --border: #273446;
+        --text: #e6edf3;
+        --muted: #8b9bb0;
+        --accent: #10b981;
+      }
+      * { box-sizing: border-box; }
+      html, body {
+        margin: 0;
+        padding: 0;
+        height: 100%;
+        font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+        background: var(--bg);
+        color: var(--text);
+      }
+      .shell {
+        display: grid;
+        grid-template-rows: auto 1fr;
+        height: 100vh;
+      }
+      header {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 10px;
+        padding: 10px 14px;
+        background: var(--surface);
+        border-bottom: 1px solid var(--border);
+      }
+      .brand {
+        font-weight: 700;
+        font-size: 14px;
+        white-space: nowrap;
+        margin-right: 8px;
+      }
+      .url-input {
+        flex: 1;
+        min-width: 240px;
+        padding: 7px 10px;
+        border-radius: 4px;
+        border: 1px solid var(--border);
+        background: #0c1016;
+        color: var(--text);
+        font-family: monospace;
+        font-size: 12px;
+      }
+      button {
+        padding: 7px 12px;
+        border-radius: 4px;
+        border: 1px solid var(--border);
+        background: #1d2735;
+        color: var(--text);
+        font-size: 12px;
+        font-weight: 600;
+        cursor: pointer;
+      }
+      button.primary {
+        background: var(--accent);
+        border-color: var(--accent);
+        color: #052e16;
+      }
+      .workspace {
+        display: grid;
+        grid-template-columns: 290px 1fr;
+        min-height: 0;
+      }
+      aside {
+        background: var(--surface);
+        border-right: 1px solid var(--border);
+        padding: 12px;
+        overflow-y: auto;
+        font-size: 12px;
+      }
+      #map {
+        width: 100%;
+        height: 100%;
+      }
+      .section-title {
+        font-weight: 700;
+        margin: 12px 0 6px;
+        font-size: 12px;
+      }
+      .diag {
+        padding: 8px;
+        border-radius: 4px;
+        border: 1px solid var(--border);
+        background: #0c1016;
+        font-size: 11px;
+        line-height: 1.45;
+        word-break: break-word;
+      }
+      .diag.ok { border-color: #10b981; color: #6ee7b7; }
+      .diag.err { border-color: #ef4444; color: #fca5a5; }
+      .layer-row {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        padding: 6px 8px;
+        margin-bottom: 5px;
+        border: 1px solid var(--border);
+        border-radius: 4px;
+      }
+      select {
+        width: 100%;
+        padding: 6px;
+        background: #0c1016;
+        color: var(--text);
+        border: 1px solid var(--border);
+        border-radius: 4px;
+        font-size: 12px;
+      }
+      table {
+        width: 100%;
+        border-collapse: collapse;
+        font-size: 11px;
+      }
+      td {
+        padding: 4px 6px;
+        border-bottom: 1px solid var(--border);
+      }
+      td:first-child {
+        color: var(--muted);
+        font-family: monospace;
+      }
+    </style>
+  </head>
+  <body>
+    <div class="shell">
+      <header>
+        <span class="brand">TopoPress Web Viewer</span>
+        <input
+          id="manifestUrl"
+          class="url-input"
+          type="text"
+          placeholder="Paste Dropbox share link (dl=0 auto-normalized to raw=1) or manifest JSON URL..."
+        />
+        <button id="loadBtn" class="primary" type="button">Load Manifest</button>
+        <button id="demoBtn" type="button">Load Sample Project</button>
+        <button id="fitBtn" type="button">Zoom to Extent</button>
+      </header>
+
+      <div class="workspace">
+        <aside>
+          <div id="diag" class="diag">
+            Ready. Pass <code>?manifest=https://www.dropbox.com/...&amp;dl=0</code> in the URL or paste a Dropbox share link above.
+          </div>
+
+          <div class="section-title">Basemap</div>
+          <select id="basemapSelect">
+            <option value="usgsTopo">USGS US Topo</option>
+            <option value="usgsImagery">USGS NAIP / Imagery</option>
+            <option value="usgsHillshade">USGS 3DEP Shaded Relief</option>
+            <option value="osm">OpenStreetMap Standard</option>
+            <option value="cartoDark">Carto Dark Matter</option>
+          </select>
+
+          <div class="section-title">Vector Layers</div>
+          <div id="layerList">No manifest loaded yet.</div>
+
+          <div class="section-title">Feature Attributes</div>
+          <div id="attrPanel" style="color: var(--muted)">
+            Click any vector feature on the map to inspect its attributes.
+          </div>
+        </aside>
+
+        <div id="map"></div>
+      </div>
+    </div>
+
+    <script>
+      /**
+       * Dropbox URL normalizer: converts ?dl=0 share links to CORS-friendly raw=1 / dl.dropboxusercontent.com
+       */
+      function normalizeDropboxUrl(rawUrl) {
+        let url = (rawUrl || '').trim();
+        const notes = [];
+        if (/dropbox\.com/i.test(url)) {
+          if (url.includes('www.dropbox.com')) {
+            url = url.replace('www.dropbox.com', 'dl.dropboxusercontent.com');
+            notes.push('Host rewritten to dl.dropboxusercontent.com');
+          }
+          if (/[?&]dl=0\b/.test(url)) {
+            url = url.replace(/([?&])dl=0\b/, '$1raw=1');
+            notes.push('Normalized dl=0 -> raw=1');
+          } else if (!/[?&](raw=1|dl=1)\b/.test(url)) {
+            url += (url.includes('?') ? '&' : '?') + 'raw=1';
+            notes.push('Appended raw=1');
+          }
+        }
+        return { url, notes };
+      }
+
+      const BASEMAPS = {
+        usgsTopo: L.tileLayer('https://basemap.nationalmap.gov/arcgis/rest/services/USGSTopo/MapServer/tile/{z}/{y}/{x}', {
+          attribution: 'USGS US Topo',
+        }),
+        usgsImagery: L.tileLayer('https://basemap.nationalmap.gov/arcgis/rest/services/USGSImageryOnly/MapServer/tile/{z}/{y}/{x}', {
+          attribution: 'USGS NAIP / Imagery',
+        }),
+        usgsHillshade: L.tileLayer('https://basemap.nationalmap.gov/arcgis/rest/services/USGSShadedReliefOnly/MapServer/tile/{z}/{y}/{x}', {
+          attribution: 'USGS 3DEP Hillshade',
+        }),
+        osm: L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
+          attribution: '&copy; OpenStreetMap contributors',
+        }),
+        cartoDark: L.tileLayer('https://basemaps.cartocdn.com/dark_all/{z}/{x}/{y}.png', {
+          attribution: '&copy; CARTO',
+        }),
+      };
+
+      const map = L.map('map').setView([37.278, -82.102], 13);
+      let activeBasemap = BASEMAPS.usgsTopo.addTo(map);
+      const vectorLayerMap = new Map();
+      let combinedBounds = null;
+
+      document.getElementById('basemapSelect').addEventListener('change', (e) => {
+        map.removeLayer(activeBasemap);
+        activeBasemap = BASEMAPS[e.target.value].addTo(map);
+      });
+
+      function setDiag(msg, kind = '') {
+        const el = document.getElementById('diag');
+        el.className = 'diag ' + kind;
+        el.textContent = msg;
+      }
+
+      function renderAttributes(layerName, props) {
+        const panel = document.getElementById('attrPanel');
+        const rows = Object.entries(props || {})
+          .map(([k, v]) => `<tr><td>${k}</td><td>${v ?? ''}</td></tr>`)
+          .join('');
+        panel.innerHTML = `<div style="font-weight:700;margin-bottom:6px;color:#e6edf3">${layerName}</div><table>${rows}</table>`;
+      }
+
+      function mountManifest(manifest) {
+        vectorLayerMap.forEach((l) => map.removeLayer(l));
+        vectorLayerMap.clear();
+        combinedBounds = L.latLngBounds([]);
+
+        const listEl = document.getElementById('layerList');
+        listEl.innerHTML = '';
+
+        (manifest.layers || []).forEach((layerDef) => {
+          const fc = layerDef.inlineGeoJSON;
+          if (!fc) return;
+          const color = layerDef.symbology?.strokeColor || '#10b981';
+          const leafletLayer = L.geoJSON(fc, {
+            style: () => ({
+              color,
+              weight: layerDef.symbology?.strokeWidth || 2,
+              fillColor: layerDef.symbology?.fillColor || color,
+              fillOpacity: layerDef.symbology?.fillOpacity ?? 0.25,
+            }),
+            pointToLayer: (feat, latlng) =>
+              L.circleMarker(latlng, {
+                radius: 6,
+                fillColor: layerDef.symbology?.fillColor || '#f59e0b',
+                color: '#0f172a',
+                weight: 1.5,
+                fillOpacity: 1,
+              }),
+            onEachFeature: (feat, lyr) => {
+              lyr.on('click', () => renderAttributes(layerDef.name, feat.properties));
+            },
+          });
+
+          if (layerDef.visible !== false) leafletLayer.addTo(map);
+          if (leafletLayer.getBounds().isValid()) combinedBounds.extend(leafletLayer.getBounds());
+          vectorLayerMap.set(layerDef.id, leafletLayer);
+
+          const row = document.createElement('label');
+          row.className = 'layer-row';
+          row.innerHTML = `<span>${layerDef.name}</span><input type="checkbox" ${layerDef.visible !== false ? 'checked' : ''} />`;
+          row.querySelector('input').addEventListener('change', (ev) => {
+            if (ev.target.checked) leafletLayer.addTo(map);
+            else map.removeLayer(leafletLayer);
+          });
+          listEl.appendChild(row);
+        });
+
+        if (combinedBounds.isValid()) map.fitBounds(combinedBounds, { padding: [24, 24] });
+        setDiag(`Loaded "${manifest.projectName}" (${(manifest.layers || []).length} layers, CRS ${manifest.crs || 'EPSG:4326'}).`, 'ok');
+      }
+
+      async function loadFromUrl(raw) {
+        const { url, notes } = normalizeDropboxUrl(raw);
+        if (!url) return;
+        setDiag(`Fetching ${url} ...`);
+        try {
+          const resp = await fetch(url);
+          if (!resp.ok) throw new Error(`HTTP ${resp.status} ${resp.statusText}`);
+          const json = await resp.json();
+          mountManifest(json);
+          if (notes.length) setDiag(`Loaded (${notes.join('; ')})`, 'ok');
+        } catch (err) {
+          setDiag(
+            `Load/CORS error: ${err.message}. For Dropbox links, ensure sharing is enabled and the URL resolves to raw=1 / dl.dropboxusercontent.com.`,
+            'err'
+          );
+        }
+      }
+
+      const SAMPLE_MANIFEST = {
+        schemaVersion: '1.0',
+        projectName: 'Buchanan County Demo (Grundy, VA)',
+        crs: 'EPSG:26917',
+        center: [-82.102, 37.278],
+        zoom: 13,
+        layers: [
+          {
+            id: 'parcels',
+            name: 'Buchanan Timber Parcels',
+            visible: true,
+            symbology: { strokeColor: '#10b981', fillColor: '#10b981', fillOpacity: 0.24, strokeWidth: 2 },
+            inlineGeoJSON: {
+              type: 'FeatureCollection',
+              features: [
+                {
+                  type: 'Feature',
+                  properties: { parcel_id: 'BUC-104-A', name: 'Big Rock North Tract', acreage: 412.6, zoning: 'Timber' },
+                  geometry: {
+                    type: 'Polygon',
+                    coordinates: [[[-82.133, 37.295], [-82.114, 37.297], [-82.109, 37.287], [-82.126, 37.284], [-82.133, 37.295]]],
+                  },
+                },
+              ],
+            },
+          },
+          {
+            id: 'benchmarks',
+            name: 'USGS Benchmarks',
+            visible: true,
+            symbology: { strokeColor: '#0f172a', fillColor: '#f59e0b', strokeWidth: 2 },
+            inlineGeoJSON: {
+              type: 'FeatureCollection',
+              features: [
+                {
+                  type: 'Feature',
+                  properties: { station_id: 'BM-GRUNDY-01', name: 'Grundy Courthouse Disk', elevation_m: 325.4 },
+                  geometry: { type: 'Point', coordinates: [-82.1018, 37.2782] },
+                },
+              ],
+            },
+          },
+        ],
+      };
+
+      document.getElementById('loadBtn').addEventListener('click', () => {
+        loadFromUrl(document.getElementById('manifestUrl').value);
+      });
+      document.getElementById('demoBtn').addEventListener('click', () => mountManifest(SAMPLE_MANIFEST));
+      document.getElementById('fitBtn').addEventListener('click', () => {
+        if (combinedBounds && combinedBounds.isValid()) map.fitBounds(combinedBounds, { padding: [24, 24] });
+      });
+
+      // Auto-load ?manifest= query parameter if provided, otherwise show sample project
+      const params = new URLSearchParams(window.location.search);
+      if (params.get('manifest')) {
+        document.getElementById('manifestUrl').value = params.get('manifest');
+        loadFromUrl(params.get('manifest'));
+      } else {
+        mountManifest(SAMPLE_MANIFEST);
+      }
+    </script>
+  </body>
+</html>

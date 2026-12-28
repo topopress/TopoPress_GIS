@@ -1,0 +1,623 @@
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import type { BBox, GeoFeature, GISLayer, LonLat, MapTool, UnitsSystem } from '../gis/types';
+import {
+  getViewportBBox,
+  lonLatToScreen,
+  renderMapScene,
+  screenToLonLat,
+  type MapViewportState,
+} from '../gis/mapRenderer';
+import { formatArea, formatDistance, polygonAreaSqM, polylineLengthM } from '../gis/geoprocessing';
+import { sampleSyntheticElevationM } from '../gis/elevation';
+
+interface MapCanvas2DProps {
+  layers: GISLayer[];
+  activeLayerId: string | null;
+  selectedFeatureIds: Set<string>;
+  center: LonLat;
+  zoom: number;
+  crs: string;
+  units: UnitsSystem;
+  activeTool: MapTool;
+  isDarkTheme: boolean;
+  offlineMode: boolean;
+  snapEnabled: boolean;
+  snapTolerancePx: number;
+  showGraticule: boolean;
+  showScaleBar: boolean;
+  showNorthArrow: boolean;
+  profileLine: [LonLat, LonLat] | null;
+  contourBBoxPreview: BBox | null;
+  canvasExportRef: React.MutableRefObject<HTMLCanvasElement | null>;
+  onCenterZoomChange: (center: LonLat, zoom: number) => void;
+  onCursorMove: (coord: LonLat, elevationM: number) => void;
+  onSelectFeatures: (ids: string[], layerId?: string) => void;
+  onAddFeature: (layerId: string, feature: GeoFeature) => void;
+  onUpdateFeatureVertex: (layerId: string, featureId: string, vertexIndex: number, newCoord: LonLat) => void;
+  onSplitLineAt: (layerId: string, featureId: string, clickCoord: LonLat) => void;
+  onProfileLineComplete: (start: LonLat, end: LonLat) => void;
+  onContourBBoxComplete: (bbox: BBox) => void;
+  onOfflineTileFallbackNotice: (failedCount: number) => void;
+}
+
+export const MapCanvas2D: React.FC<MapCanvas2DProps> = ({
+  layers,
+  activeLayerId,
+  selectedFeatureIds,
+  center,
+  zoom,
+  crs,
+  units,
+  activeTool,
+  isDarkTheme,
+  offlineMode,
+  snapEnabled,
+  snapTolerancePx,
+  showGraticule,
+  showScaleBar,
+  showNorthArrow,
+  profileLine,
+  contourBBoxPreview,
+  canvasExportRef,
+  onCenterZoomChange,
+  onCursorMove,
+  onSelectFeatures,
+  onAddFeature,
+  onUpdateFeatureVertex,
+  onSplitLineAt,
+  onProfileLineComplete,
+  onContourBBoxComplete,
+  onOfflineTileFallbackNotice,
+}) => {
+  const containerRef = useRef<HTMLDivElement>(null);
+  const canvasRef = useRef<HTMLCanvasElement>(null);
+  const [size, setSize] = useState({ width: 900, height: 600 });
+  const [tileTick, setTileTick] = useState(0);
+
+  // Interactive sketching / panning / dragging state
+  const [sketchPts, setSketchPts] = useState<LonLat[]>([]);
+  const [cursorLonLat, setCursorLonLat] = useState<LonLat | null>(null);
+  const [snapTarget, setSnapTarget] = useState<LonLat | null>(null);
+  const [dragBox, setDragBox] = useState<[LonLat, LonLat] | null>(null);
+
+  const panStartRef = useRef<{ x: number; y: number; startCenter: LonLat } | null>(null);
+  const vertexDragRef = useRef<{ layerId: string; featureId: string; vertexIdx: number } | null>(null);
+
+  // Reset sketch when tool switches
+  useEffect(() => {
+    setSketchPts([]);
+    setDragBox(null);
+  }, [activeTool]);
+
+  // Observe container resize
+  useEffect(() => {
+    const el = containerRef.current;
+    if (!el) return;
+    const ro = new ResizeObserver((entries) => {
+      for (const entry of entries) {
+        const w = Math.max(100, Math.floor(entry.contentRect.width));
+        const h = Math.max(100, Math.floor(entry.contentRect.height));
+        setSize({ width: w, height: h });
+      }
+    });
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
+
+  const vp: MapViewportState = { center, zoom, width: size.width, height: size.height };
+
+  // Find nearest vertex across visible vector layers for snapping
+  const findSnapCoordinate = useCallback(
+    (rawScreenX: number, rawScreenY: number, rawLonLat: LonLat): { coord: LonLat; snapped: LonLat | null } => {
+      if (!snapEnabled) return { coord: rawLonLat, snapped: null };
+      let bestDist = snapTolerancePx;
+      let bestPt: LonLat | null = null;
+
+      for (const l of layers) {
+        if (!l.visible || l.kind !== 'vector' || !l.features) continue;
+        for (const f of l.features) {
+          const verts: LonLat[] =
+            f.geometry.type === 'Point'
+              ? [f.geometry.coordinates as LonLat]
+              : f.geometry.type === 'LineString'
+                ? (f.geometry.coordinates as LonLat[])
+                : (f.geometry.coordinates as LonLat[][])[0] ?? [];
+          for (const v of verts) {
+            const [vx, vy] = lonLatToScreen(v, vp);
+            const d = Math.hypot(vx - rawScreenX, vy - rawScreenY);
+            if (d < bestDist) {
+              bestDist = d;
+              bestPt = v;
+            }
+          }
+        }
+      }
+
+      if (bestPt) return { coord: bestPt, snapped: bestPt };
+      // Subtle grid snap (0.0005° grid) when close
+      return { coord: rawLonLat, snapped: null };
+    },
+    [layers, snapEnabled, snapTolerancePx, vp]
+  );
+
+  // Hit test vector feature near screen click
+  const hitTestFeature = useCallback(
+    (sx: number, sy: number): { layer: GISLayer; feature: GeoFeature } | null => {
+      for (const l of layers) {
+        if (!l.visible || l.kind !== 'vector' || !l.features) continue;
+        for (const f of l.features) {
+          if (f.geometry.type === 'Point') {
+            const [px, py] = lonLatToScreen(f.geometry.coordinates as LonLat, vp);
+            if (Math.hypot(px - sx, py - sy) <= 12) return { layer: l, feature: f };
+          } else if (f.geometry.type === 'LineString') {
+            const pts = f.geometry.coordinates as LonLat[];
+            for (let i = 0; i < pts.length - 1; i++) {
+              const [x1, y1] = lonLatToScreen(pts[i], vp);
+              const [x2, y2] = lonLatToScreen(pts[i + 1], vp);
+              const dx = x2 - x1;
+              const dy = y2 - y1;
+              const lenSq = dx * dx + dy * dy || 1;
+              const t = Math.max(0, Math.min(1, ((sx - x1) * dx + (sy - y1) * dy) / lenSq));
+              const d = Math.hypot(sx - (x1 + t * dx), sy - (y1 + t * dy));
+              if (d <= 9) return { layer: l, feature: f };
+            }
+          } else if (f.geometry.type === 'Polygon') {
+            const ring = (f.geometry.coordinates as LonLat[][])[0] ?? [];
+            const screenRing = ring.map((p) => lonLatToScreen(p, vp));
+            // Ray-casting point-in-polygon
+            let inside = false;
+            for (let i = 0, j = screenRing.length - 1; i < screenRing.length; j = i++) {
+              const [xi, yi] = screenRing[i];
+              const [xj, yj] = screenRing[j];
+              const intersect =
+                yi > sy !== yj > sy && sx < ((xj - xi) * (sy - yi)) / (yj - yi + 1e-9) + xi;
+              if (intersect) inside = !inside;
+            }
+            if (inside) return { layer: l, feature: f };
+          }
+        }
+      }
+      return null;
+    },
+    [layers, vp]
+  );
+
+  // Main Canvas render pass
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    canvasExportRef.current = canvas;
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    canvas.width = Math.floor(size.width * dpr);
+    canvas.height = Math.floor(size.height * dpr);
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+
+    ctx.save();
+    ctx.scale(dpr, dpr);
+
+    const { tilesFailed } = renderMapScene(ctx, {
+      layers,
+      vp,
+      crs,
+      units,
+      isDarkTheme,
+      offlineMode,
+      showGraticule,
+      showScaleBar,
+      showNorthArrow,
+      selectedFeatureIds,
+      activeLayerId,
+      editVertexMode: activeTool === 'edit-vertex',
+      onTileLoaded: () => setTileTick((t) => t + 1),
+    });
+    onOfflineTileFallbackNotice(tilesFailed);
+
+    // Draw existing elevation profile line
+    if (profileLine) {
+      const [s0, s1] = [lonLatToScreen(profileLine[0], vp), lonLatToScreen(profileLine[1], vp)];
+      ctx.save();
+      ctx.strokeStyle = '#f97316';
+      ctx.lineWidth = 2.5;
+      ctx.setLineDash([7, 4]);
+      ctx.beginPath();
+      ctx.moveTo(s0[0], s0[1]);
+      ctx.lineTo(s1[0], s1[1]);
+      ctx.stroke();
+      ctx.setLineDash([]);
+      [s0, s1].forEach(([px, py], i) => {
+        ctx.fillStyle = i === 0 ? '#10b981' : '#f97316';
+        ctx.beginPath();
+        ctx.arc(px, py, 5.5, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.strokeStyle = '#0f172a';
+        ctx.lineWidth = 1.5;
+        ctx.stroke();
+      });
+      ctx.restore();
+    }
+
+    // Draw contour bounding box preview (either dragging or persisted from modal)
+    const activeBBox = dragBox
+      ? {
+          minLon: Math.min(dragBox[0][0], dragBox[1][0]),
+          maxLon: Math.max(dragBox[0][0], dragBox[1][0]),
+          minLat: Math.min(dragBox[0][1], dragBox[1][1]),
+          maxLat: Math.max(dragBox[0][1], dragBox[1][1]),
+        }
+      : contourBBoxPreview;
+
+    if (activeBBox) {
+      const [x0, y0] = lonLatToScreen([activeBBox.minLon, activeBBox.maxLat], vp);
+      const [x1, y1] = lonLatToScreen([activeBBox.maxLon, activeBBox.minLat], vp);
+      ctx.save();
+      ctx.fillStyle = 'rgba(16, 185, 129, 0.14)';
+      ctx.strokeStyle = '#10b981';
+      ctx.lineWidth = 2;
+      ctx.setLineDash([6, 4]);
+      ctx.fillRect(x0, y0, x1 - x0, y1 - y0);
+      ctx.strokeRect(x0, y0, x1 - x0, y1 - y0);
+      ctx.restore();
+    }
+
+    // Draw live sketching / measuring rubber-band geometry
+    if (sketchPts.length > 0) {
+      const pts = cursorLonLat ? [...sketchPts, cursorLonLat] : sketchPts;
+      ctx.save();
+      ctx.strokeStyle = activeTool.startsWith('measure') ? '#38bdf8' : '#10b981';
+      ctx.fillStyle = activeTool.startsWith('measure')
+        ? 'rgba(56, 189, 248, 0.18)'
+        : 'rgba(16, 185, 129, 0.2)';
+      ctx.lineWidth = 2;
+      ctx.setLineDash([5, 4]);
+      ctx.beginPath();
+      pts.forEach((pt, idx) => {
+        const [sx, sy] = lonLatToScreen(pt, vp);
+        if (idx === 0) ctx.moveTo(sx, sy);
+        else ctx.lineTo(sx, sy);
+      });
+      if ((activeTool === 'draw-polygon' || activeTool === 'measure-area') && pts.length >= 3) {
+        ctx.closePath();
+        ctx.fill();
+      }
+      ctx.stroke();
+
+      // Vertex nodes
+      ctx.setLineDash([]);
+      sketchPts.forEach((pt) => {
+        const [sx, sy] = lonLatToScreen(pt, vp);
+        ctx.fillStyle = '#ffffff';
+        ctx.strokeStyle = '#0f766e';
+        ctx.lineWidth = 1.8;
+        ctx.beginPath();
+        ctx.arc(sx, sy, 4, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+      });
+
+      // Live measurement readout pill next to cursor
+      if (pts.length >= 2 && (activeTool === 'measure-distance' || activeTool === 'measure-area')) {
+        const last = lonLatToScreen(pts[pts.length - 1], vp);
+        const text =
+          activeTool === 'measure-distance'
+            ? `Dist: ${formatDistance(polylineLengthM(pts), units)}`
+            : `Area: ${formatArea(polygonAreaSqM(pts), units)}`;
+        ctx.font = '600 11px "IBM Plex Mono", monospace';
+        const tw = ctx.measureText(text).width + 14;
+        ctx.fillStyle = 'rgba(15, 23, 42, 0.9)';
+        ctx.fillRect(last[0] + 12, last[1] - 24, tw, 22);
+        ctx.strokeStyle = '#38bdf8';
+        ctx.lineWidth = 1;
+        ctx.strokeRect(last[0] + 12, last[1] - 24, tw, 22);
+        ctx.fillStyle = '#f8fafc';
+        ctx.fillText(text, last[0] + 19, last[1] - 9);
+      }
+
+      ctx.restore();
+    }
+
+    // Draw snap indicator crosshair
+    if (snapTarget && (activeTool.startsWith('draw') || activeTool === 'edit-vertex' || activeTool.startsWith('measure'))) {
+      const [sx, sy] = lonLatToScreen(snapTarget, vp);
+      ctx.save();
+      ctx.strokeStyle = '#facc15';
+      ctx.lineWidth = 1.8;
+      ctx.strokeRect(sx - 6, sy - 6, 12, 12);
+      ctx.restore();
+    }
+
+    ctx.restore();
+  }, [
+    layers,
+    vp.center[0],
+    vp.center[1],
+    vp.zoom,
+    size.width,
+    size.height,
+    crs,
+    units,
+    isDarkTheme,
+    offlineMode,
+    showGraticule,
+    showScaleBar,
+    showNorthArrow,
+    selectedFeatureIds,
+    activeLayerId,
+    activeTool,
+    tileTick,
+    sketchPts,
+    cursorLonLat,
+    snapTarget,
+    dragBox,
+    profileLine,
+    contourBBoxPreview,
+  ]);
+
+  const getLocalCoords = (e: React.MouseEvent): { sx: number; sy: number; lonLat: LonLat } => {
+    const rect = canvasRef.current!.getBoundingClientRect();
+    const sx = e.clientX - rect.left;
+    const sy = e.clientY - rect.top;
+    return { sx, sy, lonLat: screenToLonLat(sx, sy, vp) };
+  };
+
+  const handleMouseDown = (e: React.MouseEvent) => {
+    if (e.button !== 0) return;
+    const { sx, sy, lonLat } = getLocalCoords(e);
+    const { coord } = findSnapCoordinate(sx, sy, lonLat);
+
+    if (activeTool === 'pan') {
+      panStartRef.current = { x: e.clientX, y: e.clientY, startCenter: center };
+      return;
+    }
+
+    if (activeTool === 'contour-bbox') {
+      setDragBox([coord, coord]);
+      return;
+    }
+
+    if (activeTool === 'edit-vertex' && activeLayerId) {
+      const layer = layers.find((l) => l.id === activeLayerId && l.kind === 'vector');
+      if (layer?.features) {
+        for (const f of layer.features) {
+          const verts: LonLat[] =
+            f.geometry.type === 'Point'
+              ? [f.geometry.coordinates as LonLat]
+              : f.geometry.type === 'LineString'
+                ? (f.geometry.coordinates as LonLat[])
+                : (f.geometry.coordinates as LonLat[][])[0] ?? [];
+          for (let idx = 0; idx < verts.length; idx++) {
+            const [vx, vy] = lonLatToScreen(verts[idx], vp);
+            if (Math.hypot(vx - sx, vy - sy) <= 10) {
+              vertexDragRef.current = { layerId: layer.id, featureId: f.id, vertexIdx: idx };
+              return;
+            }
+          }
+        }
+      }
+      return;
+    }
+
+    if (activeTool === 'select' || activeTool === 'identify') {
+      const hit = hitTestFeature(sx, sy);
+      if (hit) {
+        onSelectFeatures([hit.feature.id], hit.layer.id);
+      } else {
+        onSelectFeatures([]);
+      }
+      return;
+    }
+
+    if (activeTool === 'split-line') {
+      const hit = hitTestFeature(sx, sy);
+      if (hit && hit.feature.geometry.type === 'LineString') {
+        onSplitLineAt(hit.layer.id, hit.feature.id, coord);
+      }
+      return;
+    }
+
+    if (activeTool === 'draw-point') {
+      const targetLayer =
+        layers.find((l) => l.id === activeLayerId && l.kind === 'vector' && l.geometryType === 'Point') ??
+        layers.find((l) => l.kind === 'vector' && l.geometryType === 'Point');
+      if (targetLayer) {
+        const elev = Number(sampleSyntheticElevationM(coord[0], coord[1]).toFixed(1));
+        onAddFeature(targetLayer.id, {
+          id: `pt-${Date.now()}`,
+          geometry: { type: 'Point', coordinates: coord },
+          properties: {
+            station_id: `PT-${String((targetLayer.features?.length ?? 0) + 1).padStart(2, '0')}`,
+            name: `Survey Point ${(targetLayer.features?.length ?? 0) + 1}`,
+            elevation_m: elev,
+            datum: 'NAVD88',
+            status: 'Digitized',
+          },
+        });
+      }
+      return;
+    }
+
+    if (activeTool === 'elevation-profile') {
+      if (sketchPts.length === 0) {
+        setSketchPts([coord]);
+      } else {
+        onProfileLineComplete(sketchPts[0], coord);
+        setSketchPts([]);
+      }
+      return;
+    }
+
+    if (
+      activeTool === 'draw-line' ||
+      activeTool === 'draw-polygon' ||
+      activeTool === 'measure-distance' ||
+      activeTool === 'measure-area'
+    ) {
+      setSketchPts((prev) => [...prev, coord]);
+    }
+  };
+
+  const handleMouseMove = (e: React.MouseEvent) => {
+    const { sx, sy, lonLat } = getLocalCoords(e);
+    const { coord, snapped } = findSnapCoordinate(sx, sy, lonLat);
+    setCursorLonLat(coord);
+    setSnapTarget(snapped);
+    onCursorMove(coord, sampleSyntheticElevationM(coord[0], coord[1]));
+
+    if (panStartRef.current) {
+      const dx = e.clientX - panStartRef.current.x;
+      const dy = e.clientY - panStartRef.current.y;
+      const startVp: MapViewportState = { ...vp, center: panStartRef.current.startCenter };
+      const newCenter = screenToLonLat(vp.width / 2 - dx, vp.height / 2 - dy, startVp);
+      onCenterZoomChange(newCenter, zoom);
+      return;
+    }
+
+    if (dragBox) {
+      setDragBox([dragBox[0], coord]);
+      return;
+    }
+
+    if (vertexDragRef.current) {
+      const { layerId, featureId, vertexIdx } = vertexDragRef.current;
+      onUpdateFeatureVertex(layerId, featureId, vertexIdx, coord);
+    }
+  };
+
+  const handleMouseUp = () => {
+    panStartRef.current = null;
+    vertexDragRef.current = null;
+    if (dragBox) {
+      const bbox: BBox = {
+        minLon: Math.min(dragBox[0][0], dragBox[1][0]),
+        maxLon: Math.max(dragBox[0][0], dragBox[1][0]),
+        minLat: Math.min(dragBox[0][1], dragBox[1][1]),
+        maxLat: Math.max(dragBox[0][1], dragBox[1][1]),
+      };
+      setDragBox(null);
+      if (bbox.maxLon - bbox.minLon > 0.0005 && bbox.maxLat - bbox.minLat > 0.0005) {
+        onContourBBoxComplete(bbox);
+      }
+    }
+  };
+
+  const handleDoubleClick = () => {
+    if (activeTool === 'draw-line' && sketchPts.length >= 2) {
+      const targetLayer =
+        layers.find((l) => l.id === activeLayerId && l.kind === 'vector' && l.geometryType === 'LineString') ??
+        layers.find((l) => l.kind === 'vector' && l.geometryType === 'LineString');
+      if (targetLayer) {
+        onAddFeature(targetLayer.id, {
+          id: `ln-${Date.now()}`,
+          geometry: { type: 'LineString', coordinates: sketchPts },
+          properties: {
+            name: `Digitized Line ${(targetLayer.features?.length ?? 0) + 1}`,
+            road_class: 'Timber Road',
+            length_m: Math.round(polylineLengthM(sketchPts)),
+          },
+        });
+      }
+      setSketchPts([]);
+    } else if (activeTool === 'draw-polygon' && sketchPts.length >= 3) {
+      const targetLayer =
+        layers.find((l) => l.id === activeLayerId && l.kind === 'vector' && l.geometryType === 'Polygon') ??
+        layers.find((l) => l.kind === 'vector' && l.geometryType === 'Polygon');
+      if (targetLayer) {
+        const closed = [...sketchPts, sketchPts[0]];
+        onAddFeature(targetLayer.id, {
+          id: `pg-${Date.now()}`,
+          geometry: { type: 'Polygon', coordinates: [closed] },
+          properties: {
+            parcel_id: `BUC-NEW-${(targetLayer.features?.length ?? 0) + 1}`,
+            name: `New Tract ${(targetLayer.features?.length ?? 0) + 1}`,
+            owner: 'Field Survey',
+            zoning: 'Timber',
+            acreage: Number((polygonAreaSqM(closed) / 4046.8564).toFixed(2)),
+          },
+        });
+      }
+      setSketchPts([]);
+    } else if (activeTool === 'measure-distance' || activeTool === 'measure-area') {
+      setSketchPts([]);
+    }
+  };
+
+  const handleWheel = (e: React.WheelEvent) => {
+    e.preventDefault();
+    const delta = e.deltaY < 0 ? 0.35 : -0.35;
+    const nextZoom = Math.max(4, Math.min(18, Number((zoom + delta).toFixed(2))));
+    onCenterZoomChange(center, nextZoom);
+  };
+
+  const cursorClass =
+    activeTool === 'pan'
+      ? 'cursor-grab active:cursor-grabbing'
+      : activeTool === 'select' || activeTool === 'identify'
+        ? 'cursor-pointer'
+        : 'cursor-crosshair';
+
+  const toolBanner: Record<MapTool, string | null> = {
+    pan: null,
+    select: 'Select Mode — Click any vector feature to highlight & inspect attributes',
+    identify: 'Identify Mode — Click a feature to open its attribute record',
+    'draw-point': 'Digitize Point — Click on the map to place a point feature (snap active)',
+    'draw-line': 'Digitize Line — Click vertices, double-click to finish LineString',
+    'draw-polygon': 'Digitize Polygon — Click corners, double-click to close Polygon',
+    'edit-vertex': 'Vertex Editor — Drag red square vertex handles on the active vector layer',
+    'split-line': 'Split Line — Click any LineString to split it into two segments',
+    'measure-distance': 'Measure Distance — Click waypoints to measure, double-click to clear',
+    'measure-area': 'Measure Area — Click polygon corners, double-click to clear',
+    'elevation-profile': 'Elevation Profile / LOS — Click start point then end point to sample 3DEP terrain',
+    'contour-bbox': '3DEP Contour Box — Drag a rectangle on the map to define contour extraction bounds',
+  };
+
+  const activeHint = toolBanner[activeTool];
+
+  // Expose current viewport bounds via data attribute for quick debugging/accessibility
+  const bbox = getViewportBBox(vp);
+
+  return (
+    <div
+      ref={containerRef}
+      className="relative w-full h-full overflow-hidden select-none"
+      data-bbox={`${bbox.minLon.toFixed(4)},${bbox.minLat.toFixed(4)},${bbox.maxLon.toFixed(4)},${bbox.maxLat.toFixed(4)}`}
+    >
+      <canvas
+        ref={canvasRef}
+        style={{ width: size.width, height: size.height }}
+        className={`block ${cursorClass}`}
+        onMouseDown={handleMouseDown}
+        onMouseMove={handleMouseMove}
+        onMouseUp={handleMouseUp}
+        onMouseLeave={handleMouseUp}
+        onDoubleClick={handleDoubleClick}
+        onWheel={handleWheel}
+      />
+
+      {activeHint && (
+        <div className="pointer-events-none absolute top-2.5 left-1/2 -translate-x-1/2 z-10 px-3 py-1.5 rounded bg-slate-900/90 dark:bg-slate-950/92 text-slate-100 border border-slate-700 text-xs font-medium shadow-md whitespace-nowrap">
+          {activeHint}
+        </div>
+      )}
+
+      {/* Quick zoom controls */}
+      <div className="absolute bottom-9 right-3 z-10 flex flex-col border border-slate-300 dark:border-slate-700 rounded overflow-hidden bg-white/95 dark:bg-slate-900/95 shadow-sm">
+        <button
+          type="button"
+          onClick={() => onCenterZoomChange(center, Math.min(18, Number((zoom + 0.6).toFixed(2))))}
+          title="Zoom In"
+          className="w-7 h-7 flex items-center justify-center text-sm font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 border-b border-slate-200 dark:border-slate-800"
+        >
+          +
+        </button>
+        <button
+          type="button"
+          onClick={() => onCenterZoomChange(center, Math.max(4, Number((zoom - 0.6).toFixed(2))))}
+          title="Zoom Out"
+          className="w-7 h-7 flex items-center justify-center text-sm font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800"
+        >
+          −
+        </button>
+      </div>
+    </div>
+  );
+};

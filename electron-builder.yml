@@ -1,0 +1,44 @@
+appId: io.topopress.gis
+productName: TopoPress GIS
+copyright: Copyright © 2026 TopoPress GIS Contributors
+directories:
+  output: release
+  buildResources: build
+files:
+  - dist/**/*
+  - dist-electron/**/*
+  - package.json
+asar: true
+win:
+  target:
+    - target: portable
+      arch:
+        - x64
+    - target: nsis
+      arch:
+        - x64
+    - target: zip
+      arch:
+        - x64
+  requestedExecutionLevel: asInvoker
+  signAndEditExecutable: false
+portable:
+  artifactName: TopoPress-GIS-${version}-Portable-x64.exe
+nsis:
+  oneClick: false
+  perMachine: false
+  allowElevation: false
+  allowToChangeInstallationDirectory: true
+  createDesktopShortcut: true
+  createStartMenuShortcut: true
+  artifactName: TopoPress-GIS-${version}-UserSetup-x64.exe
+mac:
+  target:
+    - dmg
+    - zip
+  category: public.app-category.utilities
+linux:
+  target:
+    - AppImage
+    - tar.gz
+  category: Science

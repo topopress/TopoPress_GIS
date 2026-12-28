@@ -1,0 +1,344 @@
+import React, { useState } from 'react';
+import { Mountain, SquareDashed, X } from 'lucide-react';
+import type { BBox, ContourRequest, GISLayer } from '../gis/types';
+import { generateContours3DEP } from '../gis/elevation';
+
+interface ContourModalProps {
+  currentViewBBox: BBox;
+  drawnBBox: BBox | null;
+  offlineMode: boolean;
+  onRequestDrawBBox: () => void;
+  onAddContourLayer: (layer: GISLayer, summary: string) => void;
+  onClose: () => void;
+}
+
+const PRESET_INTERVALS: Array<{ label: string; value: number; unit: 'm' | 'ft' }> = [
+  { label: '1 m', value: 1, unit: 'm' },
+  { label: '2 m', value: 2, unit: 'm' },
+  { label: '5 m', value: 5, unit: 'm' },
+  { label: '10 m', value: 10, unit: 'm' },
+  { label: '20 m', value: 20, unit: 'm' },
+  { label: '40 ft', value: 40, unit: 'ft' },
+];
+
+export const ContourModal: React.FC<ContourModalProps> = ({
+  currentViewBBox,
+  drawnBBox,
+  offlineMode,
+  onRequestDrawBBox,
+  onAddContourLayer,
+  onClose,
+}) => {
+  const [extentMode, setExtentMode] = useState<'view' | 'drawn'>(drawnBBox ? 'drawn' : 'view');
+  const [intervalValue, setIntervalValue] = useState<number>(10);
+  const [intervalUnit, setIntervalUnit] = useState<'m' | 'ft'>('m');
+  const [indexEvery, setIndexEvery] = useState<number>(5);
+  const [smooth, setSmooth] = useState<boolean>(true);
+  const [useLive3DEP, setUseLive3DEP] = useState<boolean>(!offlineMode);
+  const [minorColor, setMinorColor] = useState<string>('#c27849');
+  const [indexColor, setIndexColor] = useState<string>('#f59e0b');
+  const [layerName, setLayerName] = useState<string>('USGS 3DEP Contours (10m)');
+  const [running, setRunning] = useState(false);
+  const [statusMsg, setStatusMsg] = useState<string | null>(null);
+
+  const activeBBox = extentMode === 'drawn' && drawnBBox ? drawnBBox : currentViewBBox;
+
+  const applyPreset = (value: number, unit: 'm' | 'ft') => {
+    setIntervalValue(value);
+    setIntervalUnit(unit);
+    setLayerName(`USGS 3DEP Contours (${value}${unit})`);
+  };
+
+  const handleGenerate = async () => {
+    setRunning(true);
+    setStatusMsg('Querying USGS 1m 3DEP elevation grid & running Marching Squares...');
+    try {
+      const req: ContourRequest = {
+        bbox: activeBBox,
+        intervalValue: Math.max(0.5, intervalValue),
+        intervalUnit,
+        indexEvery,
+        smooth,
+        useLive3DEP: useLive3DEP && !offlineMode,
+        layerName,
+        minorColor,
+        indexColor,
+      };
+      const res = await generateContours3DEP(req);
+      const newLayer: GISLayer = {
+        id: `contours-3dep-${Date.now()}`,
+        name: layerName.trim() || `3DEP Contours (${intervalValue}${intervalUnit})`,
+        kind: 'vector',
+        group: 'Terrain & Elevation',
+        visible: true,
+        opacity: 0.92,
+        blendMode: 'source-over',
+        crs: 'EPSG:4326',
+        format: 'USGS 3DEP Vector',
+        geometryType: 'LineString',
+        features: res.features,
+        bounds: activeBBox,
+        symbology: {
+          mode: 'categorized',
+          field: 'contour_type',
+          strokeColor: minorColor,
+          fillColor: minorColor,
+          fillOpacity: 0,
+          strokeWidth: 1.1,
+          pointRadius: 3,
+          labelField: 'label',
+          showLabels: true,
+          rules: [
+            {
+              id: 'idx',
+              label: `Index Contour (every ${indexEvery})`,
+              value: 'Index',
+              strokeColor: indexColor,
+              fillColor: indexColor,
+              strokeWidth: 2.1,
+            },
+            {
+              id: 'int',
+              label: `Intermediate (${intervalValue}${intervalUnit})`,
+              value: 'Intermediate',
+              strokeColor: minorColor,
+              fillColor: minorColor,
+              strokeWidth: 1.0,
+            },
+          ],
+        },
+        metadata: {
+          elevationSource: res.source,
+          elevationRange: `${res.minM.toFixed(1)}m – ${res.maxM.toFixed(1)}m`,
+          gridResolution: res.gridSize,
+        },
+      };
+      onAddContourLayer(
+        newLayer,
+        `Generated ${res.features.length} contour lines (${res.source}, ${res.minM.toFixed(0)}m–${res.maxM.toFixed(0)}m)`
+      );
+      onClose();
+    } catch (err) {
+      setStatusMsg(err instanceof Error ? err.message : 'Failed to generate contours.');
+    } finally {
+      setRunning(false);
+    }
+  };
+
+  return (
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4">
+      <div className="w-full max-w-lg rounded-md bg-white dark:bg-[#151c27] border border-slate-300 dark:border-slate-700 shadow-2xl overflow-hidden">
+        <div className="px-4 py-3 flex items-center justify-between border-b border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-[#1a2230]">
+          <div className="flex items-center gap-2">
+            <Mountain className="w-4 h-4 text-emerald-500" />
+            <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+              USGS 1m 3DEP Contour Generator
+            </h2>
+          </div>
+          <button
+            type="button"
+            onClick={onClose}
+            className="p-1 rounded text-slate-500 hover:text-slate-900 dark:hover:text-white"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+
+        <div className="p-4 space-y-4 text-xs">
+          {/* Bounding Box Selection */}
+          <div className="space-y-2">
+            <label className="block font-medium text-slate-700 dark:text-slate-200">
+              Extraction Extent
+            </label>
+            <div className="grid grid-cols-2 gap-2">
+              <button
+                type="button"
+                onClick={() => setExtentMode('view')}
+                className={`p-2 rounded border text-left transition-colors ${
+                  extentMode === 'view'
+                    ? 'border-emerald-500 bg-emerald-50 dark:bg-emerald-950/40 text-emerald-800 dark:text-emerald-200'
+                    : 'border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-300'
+                }`}
+              >
+                <div className="font-semibold">Current Map View</div>
+                <div className="text-[10.5px] opacity-75">Use active viewport bbox</div>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setExtentMode('drawn');
+                  onRequestDrawBBox();
+                }}
+                className={`p-2 rounded border text-left transition-colors flex items-start justify-between ${
+                  extentMode === 'drawn'
+                    ? 'border-emerald-500 bg-emerald-50 dark:bg-emerald-950/40 text-emerald-800 dark:text-emerald-200'
+                    : 'border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-300'
+                }`}
+              >
+                <div>
+                  <div className="font-semibold">Draw Rectangle on Map</div>
+                  <div className="text-[10.5px] opacity-75">
+                    {drawnBBox ? 'Custom box ready' : 'Click to drag bbox'}
+                  </div>
+                </div>
+                <SquareDashed className="w-4 h-4 shrink-0 mt-0.5" />
+              </button>
+            </div>
+            <div className="px-2.5 py-1.5 rounded bg-slate-100 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 font-mono tabular-nums text-[11px] text-slate-600 dark:text-slate-400">
+              W {activeBBox.minLon.toFixed(4)}° · S {activeBBox.minLat.toFixed(4)}° · E{' '}
+              {activeBBox.maxLon.toFixed(4)}° · N {activeBBox.maxLat.toFixed(4)}°
+            </div>
+          </div>
+
+          {/* Interval Presets + Custom */}
+          <div className="space-y-2">
+            <label className="block font-medium text-slate-700 dark:text-slate-200">
+              Contour Interval
+            </label>
+            <div className="flex flex-wrap gap-1.5">
+              {PRESET_INTERVALS.map((p) => (
+                <button
+                  key={p.label}
+                  type="button"
+                  onClick={() => applyPreset(p.value, p.unit)}
+                  className={`px-2.5 py-1 rounded border font-mono text-[11px] ${
+                    intervalValue === p.value && intervalUnit === p.unit
+                      ? 'bg-emerald-600 text-white border-emerald-500'
+                      : 'bg-slate-50 dark:bg-slate-900 border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-200'
+                  }`}
+                >
+                  {p.label}
+                </button>
+              ))}
+            </div>
+            <div className="grid grid-cols-3 gap-2 pt-1">
+              <label className="space-y-1">
+                <span className="text-[11px] text-slate-500 dark:text-slate-400">Custom Value</span>
+                <input
+                  type="number"
+                  min={0.5}
+                  step={0.5}
+                  value={intervalValue}
+                  onChange={(e) => {
+                    const v = Number(e.target.value);
+                    setIntervalValue(v);
+                    setLayerName(`USGS 3DEP Contours (${v}${intervalUnit})`);
+                  }}
+                  className="w-full px-2 py-1 rounded bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 font-mono tabular-nums"
+                />
+              </label>
+              <label className="space-y-1">
+                <span className="text-[11px] text-slate-500 dark:text-slate-400">Unit</span>
+                <select
+                  value={intervalUnit}
+                  onChange={(e) => {
+                    const u = e.target.value as 'm' | 'ft';
+                    setIntervalUnit(u);
+                    setLayerName(`USGS 3DEP Contours (${intervalValue}${u})`);
+                  }}
+                  className="w-full px-2 py-1 rounded bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700"
+                >
+                  <option value="m">Meters (m)</option>
+                  <option value="ft">Feet (ft)</option>
+                </select>
+              </label>
+              <label className="space-y-1">
+                <span className="text-[11px] text-slate-500 dark:text-slate-400">Index Every</span>
+                <input
+                  type="number"
+                  min={2}
+                  max={10}
+                  value={indexEvery}
+                  onChange={(e) => setIndexEvery(Number(e.target.value))}
+                  className="w-full px-2 py-1 rounded bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 font-mono tabular-nums"
+                />
+              </label>
+            </div>
+          </div>
+
+          {/* Styling & Smoothing */}
+          <div className="grid grid-cols-2 gap-3">
+            <label className="space-y-1">
+              <span className="text-[11px] text-slate-500 dark:text-slate-400">Intermediate Color</span>
+              <input
+                type="color"
+                value={minorColor}
+                onChange={(e) => setMinorColor(e.target.value)}
+                className="w-full h-7 rounded border border-slate-300 dark:border-slate-700 bg-transparent cursor-pointer"
+              />
+            </label>
+            <label className="space-y-1">
+              <span className="text-[11px] text-slate-500 dark:text-slate-400">Index Contour Color</span>
+              <input
+                type="color"
+                value={indexColor}
+                onChange={(e) => setIndexColor(e.target.value)}
+                className="w-full h-7 rounded border border-slate-300 dark:border-slate-700 bg-transparent cursor-pointer"
+              />
+            </label>
+          </div>
+
+          <label className="block space-y-1">
+            <span className="text-[11px] text-slate-500 dark:text-slate-400">Output Vector Layer Name</span>
+            <input
+              type="text"
+              value={layerName}
+              onChange={(e) => setLayerName(e.target.value)}
+              className="w-full px-2.5 py-1.5 rounded bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700"
+            />
+          </label>
+
+          <div className="space-y-2 pt-1">
+            <label className="flex items-center gap-2 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={smooth}
+                onChange={(e) => setSmooth(e.target.checked)}
+                className="accent-emerald-600"
+              />
+              <span className="text-slate-700 dark:text-slate-200">
+                Apply Chaikin cartographic smoothing
+              </span>
+            </label>
+            <label className="flex items-center gap-2 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={useLive3DEP}
+                disabled={offlineMode}
+                onChange={(e) => setUseLive3DEP(e.target.checked)}
+                className="accent-emerald-600"
+              />
+              <span className="text-slate-700 dark:text-slate-200">
+                Query live USGS 3DEP endpoint (auto-falls back to deterministic 3DEP DEM if offline)
+              </span>
+            </label>
+          </div>
+
+          {statusMsg && (
+            <div className="p-2 rounded bg-slate-100 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 text-[11px] text-slate-600 dark:text-slate-300">
+              {statusMsg}
+            </div>
+          )}
+        </div>
+
+        <div className="px-4 py-3 flex items-center justify-end gap-2 border-t border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-[#1a2230]">
+          <button
+            type="button"
+            onClick={onClose}
+            className="px-3 py-1.5 text-xs font-medium rounded border border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800"
+          >
+            Cancel
+          </button>
+          <button
+            type="button"
+            disabled={running}
+            onClick={handleGenerate}
+            className="px-4 py-1.5 text-xs font-semibold rounded bg-emerald-600 hover:bg-emerald-700 text-white disabled:opacity-50"
+          >
+            {running ? 'Generating...' : 'Generate Contours Layer'}
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+};
