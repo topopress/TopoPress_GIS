@@ -4,6 +4,7 @@ copyright: Copyright © 2026 TopoPress GIS Contributors
 directories:
   output: release
 npmRebuild: false
+publish: null
 extraMetadata:
   main: dist-electron/main.cjs
 files:
