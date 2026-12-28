@@ -27,7 +27,7 @@ function createWindow(): void {
     backgroundColor: '#0c1015',
     autoHideMenuBar: true, // TopoPress renders its own customizable GIS menu bar
     webPreferences: {
-      preload: path.join(__dirname, 'preload.js'),
+      preload: path.join(__dirname, 'preload.cjs'),
       contextIsolation: true,
       nodeIntegration: false,
       sandbox: true,

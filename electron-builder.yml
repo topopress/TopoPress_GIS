@@ -3,7 +3,8 @@ productName: TopoPress GIS
 copyright: Copyright © 2026 TopoPress GIS Contributors
 directories:
   output: release
-  buildResources: build
+extraMetadata:
+  main: dist-electron/main.cjs
 files:
   - dist/**/*
   - dist-electron/**/*
