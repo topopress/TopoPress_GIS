@@ -1,7 +1,13 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { AlertCircle, CheckCircle2, Compass, Eye, EyeOff, Link2, Maximize2, X } from 'lucide-react';
 import type { GeoFeature, GISLayer, LonLat, WebProjectManifest } from '../gis/types';
-import { lonLatToScreen, renderMapScene, screenToLonLat, type MapViewportState } from '../gis/mapRenderer';
+import {
+  lonLatToScreen,
+  renderMapScene,
+  screenToLonLat,
+  zoomViewportAroundScreenPoint,
+  type MapViewportState,
+} from '../gis/mapRenderer';
 import { ONLINE_LAYER_CATALOG } from '../gis/onlineCatalog';
 
 interface WebViewerModalProps {
@@ -37,9 +43,7 @@ export function normalizeDropboxUrl(rawUrl: string): {
 
 export const WebViewerModal: React.FC<WebViewerModalProps> = ({ initialManifest, onClose }) => {
   const [manifest, setManifest] = useState<WebProjectManifest>(initialManifest);
-  const [dropboxUrl, setDropboxUrl] = useState(
-    'https://www.dropbox.com/scl/fi/example/buchanan-county.topopress.json?rlkey=demo&dl=0'
-  );
+  const [dropboxUrl, setDropboxUrl] = useState('');
   const [diag, setDiag] = useState<{
     kind: 'info' | 'ok' | 'error';
     message: string;
@@ -96,23 +100,19 @@ export const WebViewerModal: React.FC<WebViewerModalProps> = ({ initialManifest,
       format: 'XYZ',
       sourceUrl: selectedBasemap.url,
       attribution: selectedBasemap.attribution,
-      metadata: { fallbackStyle: selectedBasemap.fallbackStyle },
+      metadata: {
+        fallbackStyle: selectedBasemap.fallbackStyle,
+        maxNativeZoom: String(selectedBasemap.maxNativeZoom),
+        ...(selectedBasemap.overlayUrls && selectedBasemap.overlayUrls.length > 0
+          ? { overlayUrls: JSON.stringify(selectedBasemap.overlayUrls) }
+          : {}),
+      },
     },
   ];
 
   const handleLoadUrl = async () => {
     const { normalized, wasDropbox, notes } = normalizeDropboxUrl(dropboxUrl);
     if (!normalized) return;
-
-    // If user leaves the example placeholder URL, load the live project manifest with diagnostic explanation
-    if (dropboxUrl.includes('rlkey=demo')) {
-      setDiag({
-        kind: 'ok',
-        normalizedUrl: normalized,
-        message: `Normalized Dropbox share link (${notes.join('; ')}). Loaded active Buchanan County manifest preview.`,
-      });
-      return;
-    }
 
     setDiag({ kind: 'info', normalizedUrl: normalized, message: 'Fetching remote manifest JSON...' });
     try {
@@ -366,7 +366,16 @@ export const WebViewerModal: React.FC<WebViewerModalProps> = ({ initialManifest,
               }}
               onWheel={(e) => {
                 e.preventDefault();
-                setZoom((z) => Math.max(4, Math.min(18, Number((z + (e.deltaY < 0 ? 0.4 : -0.4)).toFixed(2)))));
+                const delta = e.deltaY < 0 ? 0.4 : -0.4;
+                const nextZoom = Math.max(2, Math.min(22, Number((zoom + delta).toFixed(2))));
+                if (nextZoom === zoom) return;
+                const rect = canvasRef.current?.getBoundingClientRect();
+                if (rect && rect.width > 0 && rect.height > 0) {
+                  const sx = ((e.clientX - rect.left) / rect.width) * 740;
+                  const sy = ((e.clientY - rect.top) / rect.height) * 480;
+                  setCenter(zoomViewportAroundScreenPoint(sx, sy, nextZoom, vp));
+                }
+                setZoom(nextZoom);
               }}
               className="w-full h-full object-contain rounded border border-slate-400 dark:border-slate-700 cursor-grab active:cursor-grabbing bg-white"
             />

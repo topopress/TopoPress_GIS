@@ -14,10 +14,11 @@ export const OnlineLayersModal: React.FC<OnlineLayersModalProps> = ({ onAddLayer
   const [customName, setCustomName] = useState('Custom USGS / XYZ Service');
   const [customKind, setCustomKind] = useState<LayerKind>('xyz');
   const [customUrl, setCustomUrl] = useState(
-    'https://basemap.nationalmap.gov/arcgis/rest/services/USGSImageryTopo/MapServer/tile/{z}/{y}/{x}'
+    'https://basemap.nationalmap.gov/arcgis/rest/services/USGSTopo/MapServer/tile/{z}/{y}/{x}'
   );
   const [customWmsLayers, setCustomWmsLayers] = useState('0');
   const [customCrs, setCustomCrs] = useState('EPSG:3857');
+  const [customMaxZoom, setCustomMaxZoom] = useState('16');
 
   const categories = ['All', 'USGS Topographic', 'USGS 3DEP Elevation', 'Aerial / Satellite', 'Street & Basemap'];
   const items = ONLINE_LAYER_CATALOG.filter((t) => category === 'All' || t.category === category);
@@ -37,7 +38,10 @@ export const OnlineLayersModal: React.FC<OnlineLayersModalProps> = ({ onAddLayer
       sourceUrl: customUrl.trim(),
       wmsLayers: customKind === 'wms' ? customWmsLayers : undefined,
       attribution: 'Custom Service',
-      metadata: { fallbackStyle: 'topo' },
+      metadata: {
+        fallbackStyle: 'topo',
+        maxNativeZoom: String(Math.max(1, Math.min(22, Number(customMaxZoom) || 18))),
+      },
     });
     onClose();
   };
@@ -116,7 +120,7 @@ export const OnlineLayersModal: React.FC<OnlineLayersModalProps> = ({ onAddLayer
                       {tpl.description}
                     </div>
                     <div className="text-[10.5px] font-mono text-slate-400 mt-1 truncate">
-                      {tpl.kind.toUpperCase()} · {tpl.crs} · {tpl.provider}
+                      {tpl.kind.toUpperCase()} · {tpl.crs} · Max native z{tpl.maxNativeZoom} · {tpl.provider}
                     </div>
                   </div>
                   <button
@@ -180,13 +184,25 @@ export const OnlineLayersModal: React.FC<OnlineLayersModalProps> = ({ onAddLayer
                   className="w-full px-2.5 py-1.5 rounded bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 font-mono"
                 />
               </label>
-              {customKind === 'wms' && (
+              {customKind === 'wms' ? (
                 <label className="space-y-1">
                   <span className="text-slate-500 dark:text-slate-400">WMS LAYERS Parameter</span>
                   <input
                     type="text"
                     value={customWmsLayers}
                     onChange={(e) => setCustomWmsLayers(e.target.value)}
+                    className="w-full px-2.5 py-1.5 rounded bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 font-mono"
+                  />
+                </label>
+              ) : (
+                <label className="space-y-1">
+                  <span className="text-slate-500 dark:text-slate-400">Max Native Tile Zoom (Overzooms Beyond)</span>
+                  <input
+                    type="number"
+                    min={1}
+                    max={22}
+                    value={customMaxZoom}
+                    onChange={(e) => setCustomMaxZoom(e.target.value)}
                     className="w-full px-2.5 py-1.5 rounded bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 font-mono"
                   />
                 </label>

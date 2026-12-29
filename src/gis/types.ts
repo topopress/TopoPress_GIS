@@ -192,6 +192,15 @@ export interface ProfileSample {
   visibleFromStart?: boolean;
 }
 
+export interface ProfilePoint {
+  id: string;
+  name: string;
+  distanceM: number;
+  elevationM: number;
+  lon: number;
+  lat: number;
+}
+
 export interface PrintLayoutConfig {
   title: string;
   subtitle: string;

@@ -16,6 +16,8 @@ export interface OnlineLayerTemplate {
   crs: string;
   description: string;
   fallbackStyle: 'topo' | 'hillshade' | 'satellite' | 'dark-street' | 'light-street';
+  maxNativeZoom: number;
+  overlayUrls?: string[];
 }
 
 export const ONLINE_LAYER_CATALOG: OnlineLayerTemplate[] = [
@@ -30,6 +32,7 @@ export const ONLINE_LAYER_CATALOG: OnlineLayerTemplate[] = [
     crs: 'EPSG:3857',
     description: 'Current 7.5-minute USGS topographic quadrangle basemap with contours, hydrography, and PLSS.',
     fallbackStyle: 'topo',
+    maxNativeZoom: 16,
   },
   {
     id: 'usgs-imagery-topo',
@@ -37,11 +40,17 @@ export const ONLINE_LAYER_CATALOG: OnlineLayerTemplate[] = [
     provider: 'USGS National Map',
     category: 'USGS Topographic',
     kind: 'xyz',
-    url: 'https://basemap.nationalmap.gov/arcgis/rest/services/USGSImageryTopo/MapServer/tile/{z}/{y}/{x}',
-    attribution: 'USGS Imagery + Topo Overlay',
+    url: 'https://basemap.nationalmap.gov/arcgis/rest/services/USGSImageryOnly/MapServer/tile/{z}/{y}/{x}',
+    overlayUrls: [
+      'https://basemap.nationalmap.gov/arcgis/rest/services/USGSHydroCached/MapServer/tile/{z}/{y}/{x}',
+      'https://server.arcgisonline.com/ArcGIS/rest/services/Reference/World_Transportation/MapServer/tile/{z}/{y}/{x}',
+      'https://server.arcgisonline.com/ArcGIS/rest/services/Reference/World_Boundaries_and_Places/MapServer/tile/{z}/{y}/{x}',
+    ],
+    attribution: 'USGS NAIP Imagery + Hydrography, Roads & Place Labels',
     crs: 'EPSG:3857',
-    description: 'High-resolution orthoimagery combined with USGS topographic labels and boundaries.',
+    description: 'High-resolution USGS orthoimagery composited with hydrography, road networks, boundaries, and place labels.',
     fallbackStyle: 'satellite',
+    maxNativeZoom: 16,
   },
   {
     id: 'usgs-3dep-hillshade',
@@ -54,6 +63,7 @@ export const ONLINE_LAYER_CATALOG: OnlineLayerTemplate[] = [
     crs: 'EPSG:3857',
     description: 'Multidirectional hillshade derived from the 3D Elevation Program (3DEP) seamless DEM.',
     fallbackStyle: 'hillshade',
+    maxNativeZoom: 16,
   },
   {
     id: 'usgs-3dep-wms',
@@ -62,11 +72,12 @@ export const ONLINE_LAYER_CATALOG: OnlineLayerTemplate[] = [
     category: 'USGS 3DEP Elevation',
     kind: 'wms',
     url: 'https://elevation.nationalmap.gov/arcgis/services/3DEPElevation/ImageServer/WMSServer',
-    wmsLayers: '3DEPElevation:Hillshade Gray',
-    attribution: 'USGS 3DEP Elevation WMS',
+    wmsLayers: '3DEPElevation:Hillshade Multidirectional',
+    attribution: 'USGS 3DEP Bare Earth Elevation WMS',
     crs: 'EPSG:3857',
-    description: 'OGC WMS elevation & shaded relief service supporting custom hillshade/slope/aspect rendering.',
+    description: 'Live OGC WMS bare-earth 3DEP elevation service supporting multidirectional hillshade, elevation tint, slope, aspect, and contours.',
     fallbackStyle: 'hillshade',
+    maxNativeZoom: 18,
   },
   {
     id: 'usgs-naip-imagery',
@@ -79,6 +90,7 @@ export const ONLINE_LAYER_CATALOG: OnlineLayerTemplate[] = [
     crs: 'EPSG:3857',
     description: '1-meter natural color aerial orthoimagery for forestry, parcel verification, and land cover.',
     fallbackStyle: 'satellite',
+    maxNativeZoom: 16,
   },
   {
     id: 'osm-standard',
@@ -91,6 +103,7 @@ export const ONLINE_LAYER_CATALOG: OnlineLayerTemplate[] = [
     crs: 'EPSG:3857',
     description: 'Global community-maintained street, trail, and landuse basemap.',
     fallbackStyle: 'light-street',
+    maxNativeZoom: 19,
   },
   {
     id: 'carto-dark-matter',
@@ -103,6 +116,7 @@ export const ONLINE_LAYER_CATALOG: OnlineLayerTemplate[] = [
     crs: 'EPSG:3857',
     description: 'Low-luminance dark vector basemap optimized for bright thematic overlays.',
     fallbackStyle: 'dark-street',
+    maxNativeZoom: 19,
   },
 ];
 
@@ -123,6 +137,10 @@ export function templateToLayer(tpl: OnlineLayerTemplate): GISLayer {
     metadata: {
       provider: tpl.provider,
       fallbackStyle: tpl.fallbackStyle,
+      maxNativeZoom: String(tpl.maxNativeZoom),
+      ...(tpl.overlayUrls && tpl.overlayUrls.length > 0
+        ? { overlayUrls: JSON.stringify(tpl.overlayUrls) }
+        : {}),
     },
   };
 }
@@ -138,10 +156,14 @@ export interface CachedTileEntry {
 
 class TileCacheManager {
   private cache = new Map<string, CachedTileEntry>();
-  private maxTiles = 240;
+  private maxTiles = 500;
 
   get(key: string): CachedTileEntry | undefined {
     return this.cache.get(key);
+  }
+
+  getTile(urlTemplate: string, z: number, x: number, y: number): CachedTileEntry | undefined {
+    return this.cache.get(`${urlTemplate}|${z}|${x}|${y}`);
   }
 
   requestTile(
@@ -175,10 +197,23 @@ class TileCacheManager {
       if (oldestKey) this.cache.delete(oldestKey);
     }
 
-    const url = urlTemplate
+    let url = urlTemplate
       .replace('{z}', String(z))
       .replace('{x}', String(x))
       .replace('{y}', String(y));
+
+    if (url.includes('{bbox3857}')) {
+      const ORIGIN_SHIFT = 20037508.342789244;
+      const tileSpan = (2 * ORIGIN_SHIFT) / Math.pow(2, z);
+      const minX = -ORIGIN_SHIFT + x * tileSpan;
+      const maxX = minX + tileSpan;
+      const maxY = ORIGIN_SHIFT - y * tileSpan;
+      const minY = maxY - tileSpan;
+      url = url.replace(
+        '{bbox3857}',
+        `${minX.toFixed(2)},${minY.toFixed(2)},${maxX.toFixed(2)},${maxY.toFixed(2)}`
+      );
+    }
 
     const entry: CachedTileEntry = {
       key,

@@ -1,10 +1,20 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import type { BBox, GeoFeature, GISLayer, LonLat, MapTool, UnitsSystem } from '../gis/types';
+import type {
+  BBox,
+  GeoFeature,
+  GISLayer,
+  LonLat,
+  MapTool,
+  ProfilePoint,
+  ProfileSample,
+  UnitsSystem,
+} from '../gis/types';
 import {
   getViewportBBox,
   lonLatToScreen,
   renderMapScene,
   screenToLonLat,
+  zoomViewportAroundScreenPoint,
   type MapViewportState,
 } from '../gis/mapRenderer';
 import { formatArea, formatDistance, polygonAreaSqM, polylineLengthM } from '../gis/geoprocessing';
@@ -27,6 +37,8 @@ interface MapCanvas2DProps {
   showScaleBar: boolean;
   showNorthArrow: boolean;
   profileLine: [LonLat, LonLat] | null;
+  profilePoints?: ProfilePoint[];
+  hoveredProfilePoint?: ProfileSample | null;
   contourBBoxPreview: BBox | null;
   canvasExportRef: React.MutableRefObject<HTMLCanvasElement | null>;
   onCenterZoomChange: (center: LonLat, zoom: number) => void;
@@ -57,6 +69,8 @@ export const MapCanvas2D: React.FC<MapCanvas2DProps> = ({
   showScaleBar,
   showNorthArrow,
   profileLine,
+  profilePoints = [],
+  hoveredProfilePoint = null,
   contourBBoxPreview,
   canvasExportRef,
   onCenterZoomChange,
@@ -213,10 +227,18 @@ export const MapCanvas2D: React.FC<MapCanvas2DProps> = ({
     });
     onOfflineTileFallbackNotice(tilesFailed);
 
-    // Draw existing elevation profile line
+    // Draw existing elevation profile line, endpoints A/B, placed named points, and live hover beacon
     if (profileLine) {
       const [s0, s1] = [lonLatToScreen(profileLine[0], vp), lonLatToScreen(profileLine[1], vp)];
       ctx.save();
+      // Subtle dark casing behind dashed line for visibility on both bright & dark basemaps
+      ctx.strokeStyle = 'rgba(15, 23, 42, 0.7)';
+      ctx.lineWidth = 4.5;
+      ctx.beginPath();
+      ctx.moveTo(s0[0], s0[1]);
+      ctx.lineTo(s1[0], s1[1]);
+      ctx.stroke();
+
       ctx.strokeStyle = '#f97316';
       ctx.lineWidth = 2.5;
       ctx.setLineDash([7, 4]);
@@ -225,15 +247,105 @@ export const MapCanvas2D: React.FC<MapCanvas2DProps> = ({
       ctx.lineTo(s1[0], s1[1]);
       ctx.stroke();
       ctx.setLineDash([]);
+
+      // Endpoints A (Start) and B (End)
       [s0, s1].forEach(([px, py], i) => {
         ctx.fillStyle = i === 0 ? '#10b981' : '#f97316';
         ctx.beginPath();
+        ctx.arc(px, py, 7, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.strokeStyle = '#ffffff';
+        ctx.lineWidth = 2;
+        ctx.stroke();
+
+        ctx.fillStyle = '#0f172a';
+        ctx.font = '700 9.5px sans-serif';
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(i === 0 ? 'A' : 'B', px, py + 0.5);
+      });
+
+      // Placed named points along the profile line
+      const sortedPts = [...profilePoints].sort((a, b) => a.distanceM - b.distanceM);
+      sortedPts.forEach((pt, idx) => {
+        const [px, py] = lonLatToScreen([pt.lon, pt.lat], vp);
+        ctx.fillStyle = '#0ea5e9';
+        ctx.beginPath();
         ctx.arc(px, py, 5.5, 0, Math.PI * 2);
         ctx.fill();
-        ctx.strokeStyle = '#0f172a';
-        ctx.lineWidth = 1.5;
+        ctx.strokeStyle = '#ffffff';
+        ctx.lineWidth = 1.8;
         ctx.stroke();
+
+        const label = `P${idx + 1}: ${pt.name}`;
+        ctx.font = '600 11px sans-serif';
+        const tw = ctx.measureText(label).width + 10;
+        const bx = px + 9;
+        const by = py - 20;
+        ctx.fillStyle = 'rgba(15, 23, 42, 0.9)';
+        ctx.fillRect(bx, by, tw, 18);
+        ctx.strokeStyle = '#38bdf8';
+        ctx.lineWidth = 1;
+        ctx.strokeRect(bx, by, tw, 18);
+        ctx.fillStyle = '#f8fafc';
+        ctx.textAlign = 'left';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(label, bx + 5, by + 9.5);
       });
+
+      // Synchronized live hover crosshair beacon from TerrainProfileModal
+      if (hoveredProfilePoint) {
+        const [hx, hy] = lonLatToScreen([hoveredProfilePoint.lon, hoveredProfilePoint.lat], vp);
+        ctx.strokeStyle = '#ffffff';
+        ctx.lineWidth = 3.5;
+        ctx.beginPath();
+        ctx.arc(hx, hy, 10, 0, Math.PI * 2);
+        ctx.stroke();
+
+        ctx.strokeStyle = '#38bdf8';
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.arc(hx, hy, 10, 0, Math.PI * 2);
+        ctx.stroke();
+
+        // Crosshair ticks
+        ctx.beginPath();
+        ctx.moveTo(hx - 15, hy);
+        ctx.lineTo(hx - 5, hy);
+        ctx.moveTo(hx + 5, hy);
+        ctx.lineTo(hx + 15, hy);
+        ctx.moveTo(hx, hy - 15);
+        ctx.lineTo(hx, hy - 5);
+        ctx.moveTo(hx, hy + 5);
+        ctx.lineTo(hx, hy + 15);
+        ctx.stroke();
+
+        ctx.fillStyle = '#38bdf8';
+        ctx.beginPath();
+        ctx.arc(hx, hy, 3.5, 0, Math.PI * 2);
+        ctx.fill();
+
+        const elevTxt =
+          units === 'imperial'
+            ? `${(hoveredProfilePoint.elevationM * 3.28084).toFixed(0)} ft`
+            : `${hoveredProfilePoint.elevationM.toFixed(1)} m`;
+        const distTxt = formatDistance(hoveredProfilePoint.distanceM, units);
+        const readout = `${distTxt} · ${elevTxt}`;
+        ctx.font = '600 11px "JetBrains Mono", ui-monospace, monospace';
+        const rw = ctx.measureText(readout).width + 12;
+        const rx = hx + 14;
+        const ry = hy + 10;
+        ctx.fillStyle = 'rgba(15, 23, 42, 0.94)';
+        ctx.fillRect(rx, ry, rw, 20);
+        ctx.strokeStyle = '#38bdf8';
+        ctx.lineWidth = 1.2;
+        ctx.strokeRect(rx, ry, rw, 20);
+        ctx.fillStyle = '#e0f2fe';
+        ctx.textAlign = 'left';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(readout, rx + 6, ry + 10.5);
+      }
+
       ctx.restore();
     }
 
@@ -350,6 +462,8 @@ export const MapCanvas2D: React.FC<MapCanvas2DProps> = ({
     snapTarget,
     dragBox,
     profileLine,
+    profilePoints,
+    hoveredProfilePoint,
     contourBBoxPreview,
   ]);
 
@@ -419,20 +533,17 @@ export const MapCanvas2D: React.FC<MapCanvas2DProps> = ({
       const targetLayer =
         layers.find((l) => l.id === activeLayerId && l.kind === 'vector' && l.geometryType === 'Point') ??
         layers.find((l) => l.kind === 'vector' && l.geometryType === 'Point');
-      if (targetLayer) {
-        const elev = Number(sampleSyntheticElevationM(coord[0], coord[1]).toFixed(1));
-        onAddFeature(targetLayer.id, {
-          id: `pt-${Date.now()}`,
-          geometry: { type: 'Point', coordinates: coord },
-          properties: {
-            station_id: `PT-${String((targetLayer.features?.length ?? 0) + 1).padStart(2, '0')}`,
-            name: `Survey Point ${(targetLayer.features?.length ?? 0) + 1}`,
-            elevation_m: elev,
-            datum: 'NAVD88',
-            status: 'Digitized',
-          },
-        });
-      }
+      const count = (targetLayer?.features?.length ?? 0) + 1;
+      const elev = Number(sampleSyntheticElevationM(coord[0], coord[1]).toFixed(1));
+      onAddFeature(targetLayer?.id ?? '', {
+        id: `pt-${Date.now()}`,
+        geometry: { type: 'Point', coordinates: coord },
+        properties: {
+          id: `PT-${String(count).padStart(2, '0')}`,
+          name: `Point ${count}`,
+          elevation_m: elev,
+        },
+      });
       return;
     }
 
@@ -505,36 +616,32 @@ export const MapCanvas2D: React.FC<MapCanvas2DProps> = ({
       const targetLayer =
         layers.find((l) => l.id === activeLayerId && l.kind === 'vector' && l.geometryType === 'LineString') ??
         layers.find((l) => l.kind === 'vector' && l.geometryType === 'LineString');
-      if (targetLayer) {
-        onAddFeature(targetLayer.id, {
-          id: `ln-${Date.now()}`,
-          geometry: { type: 'LineString', coordinates: sketchPts },
-          properties: {
-            name: `Digitized Line ${(targetLayer.features?.length ?? 0) + 1}`,
-            road_class: 'Timber Road',
-            length_m: Math.round(polylineLengthM(sketchPts)),
-          },
-        });
-      }
+      const count = (targetLayer?.features?.length ?? 0) + 1;
+      onAddFeature(targetLayer?.id ?? '', {
+        id: `ln-${Date.now()}`,
+        geometry: { type: 'LineString', coordinates: sketchPts },
+        properties: {
+          id: `LN-${String(count).padStart(2, '0')}`,
+          name: `Line ${count}`,
+          length_m: Math.round(polylineLengthM(sketchPts)),
+        },
+      });
       setSketchPts([]);
     } else if (activeTool === 'draw-polygon' && sketchPts.length >= 3) {
       const targetLayer =
         layers.find((l) => l.id === activeLayerId && l.kind === 'vector' && l.geometryType === 'Polygon') ??
         layers.find((l) => l.kind === 'vector' && l.geometryType === 'Polygon');
-      if (targetLayer) {
-        const closed = [...sketchPts, sketchPts[0]];
-        onAddFeature(targetLayer.id, {
-          id: `pg-${Date.now()}`,
-          geometry: { type: 'Polygon', coordinates: [closed] },
-          properties: {
-            parcel_id: `BUC-NEW-${(targetLayer.features?.length ?? 0) + 1}`,
-            name: `New Tract ${(targetLayer.features?.length ?? 0) + 1}`,
-            owner: 'Field Survey',
-            zoning: 'Timber',
-            acreage: Number((polygonAreaSqM(closed) / 4046.8564).toFixed(2)),
-          },
-        });
-      }
+      const count = (targetLayer?.features?.length ?? 0) + 1;
+      const closed = [...sketchPts, sketchPts[0]];
+      onAddFeature(targetLayer?.id ?? '', {
+        id: `pg-${Date.now()}`,
+        geometry: { type: 'Polygon', coordinates: [closed] },
+        properties: {
+          id: `PG-${String(count).padStart(2, '0')}`,
+          name: `Polygon ${count}`,
+          area_acres: Number((polygonAreaSqM(closed) / 4046.8564).toFixed(2)),
+        },
+      });
       setSketchPts([]);
     } else if (activeTool === 'measure-distance' || activeTool === 'measure-area') {
       setSketchPts([]);
@@ -544,8 +651,17 @@ export const MapCanvas2D: React.FC<MapCanvas2DProps> = ({
   const handleWheel = (e: React.WheelEvent) => {
     e.preventDefault();
     const delta = e.deltaY < 0 ? 0.35 : -0.35;
-    const nextZoom = Math.max(4, Math.min(18, Number((zoom + delta).toFixed(2))));
-    onCenterZoomChange(center, nextZoom);
+    const nextZoom = Math.max(2, Math.min(22, Number((zoom + delta).toFixed(2))));
+    if (nextZoom === zoom) return;
+    const rect = canvasRef.current?.getBoundingClientRect();
+    if (!rect) {
+      onCenterZoomChange(center, nextZoom);
+      return;
+    }
+    const sx = e.clientX - rect.left;
+    const sy = e.clientY - rect.top;
+    const nextCenter = zoomViewportAroundScreenPoint(sx, sy, nextZoom, vp);
+    onCenterZoomChange(nextCenter, nextZoom);
   };
 
   const cursorClass =

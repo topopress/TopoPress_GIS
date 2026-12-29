@@ -1,17 +1,21 @@
 /**
- * USGS 1m 3DEP Elevation Service Adapter + Deterministic Terrain Engine
+ * USGS 1m 3DEP Elevation Service Adapter + Deterministic Fallback Terrain Engine
  *
  * Provides:
- * 1. Live USGS 3DEP Elevation Point Query Service / ImageServer adapter
- * 2. Deterministic high-fidelity Appalachian terrain model (Buchanan County, VA:
- *    Levisa Fork incised valley, Big Rock Ridge, Breaks Gorge, Slate Creek)
- *    for instant offline/rate-limited fallback and 3D terrain mesh rendering.
- * 3. Marching Squares contour extraction with Chaikin smoothing & index classification.
- * 4. Slope, Aspect, Hillshade, and Line-of-Sight elevation profile sampling.
+ * 1. Live USGS 3DEP Bare-Earth 1m / seamless DEM GeoTIFF grid fetcher directly from
+ *    https://elevation.nationalmap.gov/arcgis/rest/services/3DEPElevation/ImageServer/exportImage
+ *    (uncompressed IEEE Float32 GeoTIFF decoded in pure TypeScript with LRU caching).
+ * 2. Live USGS 3DEP Elevation Point Query Service (EPQS) probe.
+ * 3. Deterministic terrain fallback when offline or outside USGS 3DEP coverage.
+ * 4. Marching Squares contour extraction with Chaikin smoothing & index classification.
+ * 5. Real-DEM Slope, Aspect, Hillshade, and Line-of-Sight elevation profile sampling.
  */
 import type { BBox, ContourRequest, GeoFeature, LonLat, ProfileSample } from './types';
 
-// Deterministic hash & smooth value noise for crisp Appalachian ridge-and-valley relief
+const USGS_3DEP_IMAGESERVER =
+  'https://elevation.nationalmap.gov/arcgis/rest/services/3DEPElevation/ImageServer/exportImage';
+
+// Deterministic hash & smooth value noise for offline fallback terrain
 function hash2(ix: number, iy: number): number {
   const n = Math.sin(ix * 127.1 + iy * 311.7) * 43758.5453123;
   return n - Math.floor(n);
@@ -57,42 +61,335 @@ function ridgedFbm(x: number, y: number, octaves = 4): number {
 }
 
 /**
- * Deterministic elevation model centered around Buchanan County, Virginia (37.28°N, -82.10°W)
- * Elevation range ~310m (Levisa Fork river floor) to ~780m (Appalachian ridge crests).
- * Works globally anywhere on Earth with smooth topographic relief.
+ * Deterministic fallback elevation model used ONLY when offline or outside USGS 3DEP coverage.
  */
 export function sampleSyntheticElevationM(lon: number, lat: number): number {
-  // Local metric-ish coordinates anchored near Grundy, VA
-  const dx = (lon - -82.102) * 88.5; // approx km
-  const dy = (lat - 37.278) * 111.0; // approx km
+  const dx = (lon - -82.102) * 88.5;
+  const dy = (lat - 37.278) * 111.0;
 
-  // Base plateau elevation (~490m)
   const broad = fbm(dx * 0.22 + 11.4, dy * 0.22 - 4.2, 4) * 180;
   const ridges = ridgedFbm(dx * 0.48 - 3.7, dy * 0.48 + 7.1, 4) * 235;
   const micro = fbm(dx * 2.2 + 19.1, dy * 2.2 + 2.8, 3) * 28;
 
-  // Meandering Levisa Fork river valley carving NW-SE through Grundy
   const riverCenterY = -0.35 * dx + 0.55 * Math.sin(dx * 0.55) + 0.22 * Math.cos(dx * 1.15);
   const distRiver = Math.abs(dy - riverCenterY);
   const riverCarve = 185 * Math.exp(-(distRiver * distRiver) / 0.95);
 
-  // Secondary Slate Creek tributary carving from the East
-  const creekCenterY = 0.65 * (dx - 0.5) + 0.35 * Math.sin(dx * 0.9);
-  const distCreek = dx > -0.2 ? Math.abs(dy - creekCenterY) : Math.hypot(dx + 0.2, dy - creekCenterY);
-  const creekCarve = 115 * Math.exp(-(distCreek * distCreek) / 0.45);
-
-  // Breaks Gorge dramatic canyon to the WNW
-  const gorgeDist = Math.hypot(dx + 4.8, dy - 3.1);
-  const gorgeCarve = 140 * Math.exp(-(gorgeDist * gorgeDist) / 2.2);
-
-  const elev = 345 + broad + ridges + micro - riverCarve - creekCarve - gorgeCarve;
+  const elev = 345 + broad + ridges + micro - riverCarve;
   return Math.max(265, Math.min(890, elev));
 }
 
 /**
+ * Zero-dependency IEEE Float32 GeoTIFF decoder supporting both Tiled
+ * (USGS ArcGIS 3DEPElevation ImageServer default) and Striped uncompressed TIFFs.
+ */
+function decodeFloat32GeoTIFF(
+  buffer: ArrayBuffer
+): { width: number; height: number; data: Float32Array; geoBBox?: BBox } | null {
+  if (buffer.byteLength < 16) return null;
+  const view = new DataView(buffer);
+  const b0 = view.getUint8(0);
+  const b1 = view.getUint8(1);
+  let littleEndian: boolean;
+  if (b0 === 0x49 && b1 === 0x49) littleEndian = true; // 'II'
+  else if (b0 === 0x4d && b1 === 0x4d) littleEndian = false; // 'MM'
+  else return null;
+
+  const magic = view.getUint16(2, littleEndian);
+  if (magic !== 42) return null;
+
+  const ifdOffset = view.getUint32(4, littleEndian);
+  if (ifdOffset + 2 > buffer.byteLength) return null;
+
+  const numEntries = view.getUint16(ifdOffset, littleEndian);
+
+  const readTagArray = (type: number, count: number, valueOrOffset: number): number[] => {
+    const out: number[] = [];
+    if (type === 3) {
+      if (count === 1) {
+        out.push(littleEndian ? valueOrOffset & 0xffff : (valueOrOffset >>> 16) & 0xffff);
+      } else if (count === 2) {
+        const a = littleEndian ? valueOrOffset & 0xffff : (valueOrOffset >>> 16) & 0xffff;
+        const b = littleEndian ? (valueOrOffset >>> 16) & 0xffff : valueOrOffset & 0xffff;
+        out.push(a, b);
+      } else if (valueOrOffset + count * 2 <= buffer.byteLength) {
+        for (let i = 0; i < count; i++) {
+          out.push(view.getUint16(valueOrOffset + i * 2, littleEndian));
+        }
+      }
+    } else if (type === 4) {
+      if (count === 1) {
+        out.push(valueOrOffset);
+      } else if (valueOrOffset + count * 4 <= buffer.byteLength) {
+        for (let i = 0; i < count; i++) {
+          out.push(view.getUint32(valueOrOffset + i * 4, littleEndian));
+        }
+      }
+    }
+    return out;
+  };
+
+  const readDoubleArray = (type: number, count: number, valueOrOffset: number): number[] => {
+    const out: number[] = [];
+    if (type === 12 && valueOrOffset + count * 8 <= buffer.byteLength) {
+      for (let i = 0; i < count; i++) {
+        out.push(view.getFloat64(valueOrOffset + i * 8, littleEndian));
+      }
+    }
+    return out;
+  };
+
+  let width = 0;
+  let height = 0;
+  let bitsPerSample = 32;
+  let compression = 1;
+  let sampleFormat = 3;
+  let rowsPerStrip = 0;
+  let stripOffsets: number[] = [];
+  let tileWidth = 0;
+  let tileLength = 0;
+  let tileOffsets: number[] = [];
+  let pixelScale: number[] = [];
+  let tiepoint: number[] = [];
+
+  for (let i = 0; i < numEntries; i++) {
+    const entryOff = ifdOffset + 2 + i * 12;
+    if (entryOff + 12 > buffer.byteLength) break;
+    const tag = view.getUint16(entryOff, littleEndian);
+    const type = view.getUint16(entryOff + 2, littleEndian);
+    const count = view.getUint32(entryOff + 4, littleEndian);
+    const rawVal = view.getUint32(entryOff + 8, littleEndian);
+
+    if (tag === 33550) {
+      pixelScale = readDoubleArray(type, count, rawVal);
+      continue;
+    }
+    if (tag === 33922) {
+      tiepoint = readDoubleArray(type, count, rawVal);
+      continue;
+    }
+
+    const vals = readTagArray(type, count, rawVal);
+
+    if (tag === 256 && vals.length) width = vals[0];
+    else if (tag === 257 && vals.length) height = vals[0];
+    else if (tag === 258 && vals.length) bitsPerSample = vals[0];
+    else if (tag === 259 && vals.length) compression = vals[0];
+    else if (tag === 273) stripOffsets = vals;
+    else if (tag === 278 && vals.length) rowsPerStrip = vals[0];
+    else if (tag === 322 && vals.length) tileWidth = vals[0];
+    else if (tag === 323 && vals.length) tileLength = vals[0];
+    else if (tag === 324) tileOffsets = vals;
+    else if (tag === 339 && vals.length) sampleFormat = vals[0];
+  }
+
+  if (
+    width <= 0 ||
+    height <= 0 ||
+    bitsPerSample !== 32 ||
+    compression !== 1 ||
+    sampleFormat !== 3
+  ) {
+    return null;
+  }
+
+  let geoBBox: BBox | undefined;
+  if (pixelScale.length >= 2 && tiepoint.length >= 5 && pixelScale[0] > 0 && pixelScale[1] > 0) {
+    const minLon = tiepoint[3] - tiepoint[0] * pixelScale[0];
+    const maxLat = tiepoint[4] + tiepoint[1] * pixelScale[1];
+    const maxLon = minLon + width * pixelScale[0];
+    const minLat = maxLat - height * pixelScale[1];
+    if (
+      Number.isFinite(minLon) &&
+      Number.isFinite(maxLon) &&
+      Number.isFinite(minLat) &&
+      Number.isFinite(maxLat) &&
+      minLon >= -180.5 &&
+      maxLon <= 180.5 &&
+      minLat >= -90 &&
+      maxLat <= 90 &&
+      maxLon > minLon &&
+      maxLat > minLat
+    ) {
+      geoBBox = { minLon, minLat, maxLon, maxLat };
+    }
+  }
+
+  const out = new Float32Array(width * height);
+
+  if (tileOffsets.length > 0 && tileWidth > 0 && tileLength > 0) {
+    const tilesAcross = Math.ceil(width / tileWidth);
+    const tilesDown = Math.ceil(height / tileLength);
+    for (let ty = 0; ty < tilesDown; ty++) {
+      for (let tx = 0; tx < tilesAcross; tx++) {
+        const tileIdx = ty * tilesAcross + tx;
+        const offset = tileOffsets[tileIdx];
+        if (offset === undefined || offset >= buffer.byteLength) continue;
+        const maxR = Math.min(tileLength, height - ty * tileLength);
+        const maxC = Math.min(tileWidth, width - tx * tileWidth);
+        for (let r = 0; r < maxR; r++) {
+          const dstRow = (ty * tileLength + r) * width + tx * tileWidth;
+          const srcRowOff = offset + r * tileWidth * 4;
+          for (let c = 0; c < maxC; c++) {
+            const pOff = srcRowOff + c * 4;
+            if (pOff + 4 <= buffer.byteLength) {
+              out[dstRow + c] = view.getFloat32(pOff, littleEndian);
+            }
+          }
+        }
+      }
+    }
+    return { width, height, data: out, geoBBox };
+  }
+
+  if (stripOffsets.length > 0) {
+    const rps = rowsPerStrip > 0 ? rowsPerStrip : height;
+    for (let s = 0; s < stripOffsets.length; s++) {
+      const offset = stripOffsets[s];
+      const startRow = s * rps;
+      const maxR = Math.min(rps, height - startRow);
+      for (let r = 0; r < maxR; r++) {
+        const dstRow = (startRow + r) * width;
+        const srcRowOff = offset + r * width * 4;
+        for (let c = 0; c < width; c++) {
+          const pOff = srcRowOff + c * 4;
+          if (pOff + 4 <= buffer.byteLength) {
+            out[dstRow + c] = view.getFloat32(pOff, littleEndian);
+          }
+        }
+      }
+    }
+    return { width, height, data: out, geoBBox };
+  }
+
+  return null;
+}
+
+export interface ElevationGrid {
+  cols: number;
+  rows: number;
+  bbox: BBox;
+  values: Float32Array;
+  minM: number;
+  maxM: number;
+  source: 'USGS-3DEP-1m-Live' | 'Synthetic-3DEP-Fallback';
+}
+
+// LRU cache of recent USGS 3DEP DEM grids to avoid redundant requests
+const demGridCache = new Map<string, ElevationGrid>();
+const MAX_DEM_CACHE = 18;
+
+export type DEMInterpolation = 'nearest' | 'bilinear';
+
+function gridCacheKey(
+  bbox: BBox,
+  cols: number,
+  rows: number,
+  interpolation: DEMInterpolation
+): string {
+  return `${bbox.minLon.toFixed(5)},${bbox.minLat.toFixed(5)},${bbox.maxLon.toFixed(5)},${bbox.maxLat.toFixed(5)}|${cols}x${rows}|${interpolation}`;
+}
+
+/**
+ * Fetch a real floating-point elevation grid directly from the USGS 3DEP Bare Earth DEM
+ * ImageServer (automatically uses 1m LiDAR DEM where available across the United States).
+ */
+export async function fetchUSGS3DEPElevationGrid(
+  bbox: BBox,
+  cols: number,
+  rows: number,
+  signal?: AbortSignal,
+  interpolation: DEMInterpolation = 'nearest'
+): Promise<ElevationGrid | null> {
+  const clamped: BBox = {
+    minLon: Math.max(-179.99, Math.min(179.99, bbox.minLon)),
+    maxLon: Math.max(-179.99, Math.min(179.99, bbox.maxLon)),
+    minLat: Math.max(-84.99, Math.min(84.99, bbox.minLat)),
+    maxLat: Math.max(-84.99, Math.min(84.99, bbox.maxLat)),
+  };
+  if (clamped.maxLon - clamped.minLon < 1e-6 || clamped.maxLat - clamped.minLat < 1e-6) {
+    return null;
+  }
+
+  const key = gridCacheKey(clamped, cols, rows, interpolation);
+  const cached = demGridCache.get(key);
+  if (cached) return cached;
+
+  const interpParam =
+    interpolation === 'nearest' ? 'RSP_NearestNeighbor' : 'RSP_BilinearInterpolation';
+  const url =
+    `${USGS_3DEP_IMAGESERVER}?bbox=${clamped.minLon.toFixed(6)},${clamped.minLat.toFixed(6)},${clamped.maxLon.toFixed(6)},${clamped.maxLat.toFixed(6)}` +
+    `&bboxSR=4326&imageSR=4326&size=${cols},${rows}&adjustAspectRatio=false` +
+    `&format=tiff&pixelType=F32&noData=-9999&interpolation=${interpParam}&f=image`;
+
+  const timeoutMs = cols * rows >= 65536 ? 28000 : 18000;
+  const controller = new AbortController();
+  const timer = window.setTimeout(() => controller.abort(), timeoutMs);
+  const onAbort = () => controller.abort();
+  signal?.addEventListener('abort', onAbort, { once: true });
+
+  try {
+    const resp = await fetch(url, { signal: controller.signal });
+    if (!resp.ok) return null;
+    const ct = resp.headers.get('content-type') ?? '';
+    if (!ct.includes('tiff') && !ct.includes('octet-stream')) return null;
+    const buf = await resp.arrayBuffer();
+    const decoded = decodeFloat32GeoTIFF(buf);
+    if (!decoded || decoded.width !== cols || decoded.height !== rows) return null;
+
+    let minM = Infinity;
+    let maxM = -Infinity;
+    let validCount = 0;
+    const vals = decoded.data;
+
+    for (let i = 0; i < vals.length; i++) {
+      const v = vals[i];
+      if (Number.isFinite(v) && v > -500 && v < 9000) {
+        validCount++;
+        if (v < minM) minM = v;
+        if (v > maxM) maxM = v;
+      }
+    }
+
+    if (validCount === 0) return null;
+
+    // Fill NoData pixels (e.g. ocean margins or tiny voids) cleanly
+    const fillVal = minM < 5 ? 0 : minM;
+    for (let i = 0; i < vals.length; i++) {
+      const v = vals[i];
+      if (!Number.isFinite(v) || v <= -500 || v >= 9000) {
+        vals[i] = fillVal;
+        if (fillVal < minM) minM = fillVal;
+        if (fillVal > maxM) maxM = fillVal;
+      }
+    }
+
+    const grid: ElevationGrid = {
+      cols,
+      rows,
+      bbox: decoded.geoBBox ?? clamped,
+      values: vals,
+      minM,
+      maxM,
+      source: 'USGS-3DEP-1m-Live',
+    };
+
+    if (demGridCache.size >= MAX_DEM_CACHE) {
+      const oldest = demGridCache.keys().next().value;
+      if (oldest) demGridCache.delete(oldest);
+    }
+    demGridCache.set(key, grid);
+    return grid;
+  } catch {
+    return null;
+  } finally {
+    window.clearTimeout(timer);
+    signal?.removeEventListener('abort', onAbort);
+  }
+}
+
+/**
  * Live USGS 3DEP Elevation Point Query Service (EPQS) probe
- * Attempts a real lightweight probe to USGS 3DEP when online; falls back gracefully
- * to our calibrated deterministic 3DEP terrain model when offline/CORS-blocked.
  */
 export async function probeUSGS3DEPLive(lon: number, lat: number): Promise<{
   elevationM: number;
@@ -100,7 +397,7 @@ export async function probeUSGS3DEPLive(lon: number, lat: number): Promise<{
 }> {
   try {
     const controller = new AbortController();
-    const timer = window.setTimeout(() => controller.abort(), 2400);
+    const timer = window.setTimeout(() => controller.abort(), 3000);
     const url = `https://epqs.nationalmap.gov/v1/json?x=${lon.toFixed(6)}&y=${lat.toFixed(6)}&wkid=4326&units=Meters&includeDate=false`;
     const resp = await fetch(url, { signal: controller.signal });
     window.clearTimeout(timer);
@@ -112,7 +409,7 @@ export async function probeUSGS3DEPLive(lon: number, lat: number): Promise<{
       }
     }
   } catch {
-    // Expected in offline or CORS-restricted environments
+    // Expected when offline or outside coverage
   }
   return {
     elevationM: sampleSyntheticElevationM(lon, lat),
@@ -120,34 +417,21 @@ export async function probeUSGS3DEPLive(lon: number, lat: number): Promise<{
   };
 }
 
-export interface ElevationGrid {
-  cols: number;
-  rows: number;
-  bbox: BBox;
-  values: Float32Array;
-  minM: number;
-  maxM: number;
-  source: 'USGS-3DEP-Live-Calibrated' | 'Synthetic-3DEP-Fallback';
-}
-
+/**
+ * Sample a full elevation grid: pulls real USGS 3DEP 1m/bare-earth DEM GeoTIFF when online,
+ * falling back to deterministic terrain only if offline or outside USGS 3DEP coverage.
+ */
 export async function sampleElevationGrid(
   bbox: BBox,
   cols: number,
   rows: number,
-  useLiveProbe = false
+  useLive3DEP = true,
+  signal?: AbortSignal,
+  interpolation: DEMInterpolation = 'nearest'
 ): Promise<ElevationGrid> {
-  let biasM = 0;
-  let source: ElevationGrid['source'] = 'Synthetic-3DEP-Fallback';
-
-  if (useLiveProbe) {
-    const centerLon = (bbox.minLon + bbox.maxLon) / 2;
-    const centerLat = (bbox.minLat + bbox.maxLat) / 2;
-    const probe = await probeUSGS3DEPLive(centerLon, centerLat);
-    if (probe.source === 'USGS-3DEP-Live') {
-      const synthCenter = sampleSyntheticElevationM(centerLon, centerLat);
-      biasM = probe.elevationM - synthCenter;
-      source = 'USGS-3DEP-Live-Calibrated';
-    }
+  if (useLive3DEP) {
+    const live = await fetchUSGS3DEPElevationGrid(bbox, cols, rows, signal, interpolation);
+    if (live) return live;
   }
 
   const values = new Float32Array(cols * rows);
@@ -155,22 +439,96 @@ export async function sampleElevationGrid(
   let maxM = -Infinity;
 
   for (let r = 0; r < rows; r++) {
-    const ty = r / (rows - 1);
+    const ty = r / Math.max(1, rows - 1);
     const lat = bbox.maxLat - ty * (bbox.maxLat - bbox.minLat);
     for (let c = 0; c < cols; c++) {
-      const tx = c / (cols - 1);
+      const tx = c / Math.max(1, cols - 1);
       const lon = bbox.minLon + tx * (bbox.maxLon - bbox.minLon);
-      const z = sampleSyntheticElevationM(lon, lat) + biasM;
+      const z = sampleSyntheticElevationM(lon, lat);
       values[r * cols + c] = z;
       if (z < minM) minM = z;
       if (z > maxM) maxM = z;
     }
   }
 
-  return { cols, rows, bbox, values, minM, maxM, source };
+  return { cols, rows, bbox, values, minM, maxM, source: 'Synthetic-3DEP-Fallback' };
 }
 
-/** Compute slope (deg), aspect (deg 0-360), and hillshade (0-255) at a point */
+/** Smooth bilinear elevation interpolation on an ElevationGrid */
+export function sampleGridElevationM(grid: ElevationGrid, lon: number, lat: number): number {
+  const { bbox, cols, rows, values } = grid;
+  const u = Math.max(0, Math.min(1, (lon - bbox.minLon) / Math.max(1e-9, bbox.maxLon - bbox.minLon)));
+  const v = Math.max(0, Math.min(1, (bbox.maxLat - lat) / Math.max(1e-9, bbox.maxLat - bbox.minLat)));
+  const fx = u * (cols - 1);
+  const fy = v * (rows - 1);
+  const c0 = Math.floor(fx);
+  const r0 = Math.floor(fy);
+  const c1 = Math.min(cols - 1, c0 + 1);
+  const r1 = Math.min(rows - 1, r0 + 1);
+  const dx = fx - c0;
+  const dy = fy - r0;
+
+  const z00 = values[r0 * cols + c0];
+  const z10 = values[r0 * cols + c1];
+  const z01 = values[r1 * cols + c0];
+  const z11 = values[r1 * cols + c1];
+  const top = z00 + (z10 - z00) * dx;
+  const bot = z01 + (z11 - z01) * dx;
+  return top + (bot - top) * dy;
+}
+
+/** Compute slope (deg), aspect (deg 0-360), and hillshade (0-255) directly from a real ElevationGrid cell */
+export function computeGridDerivatives(
+  grid: ElevationGrid,
+  col: number,
+  row: number,
+  azimuthDeg = 315,
+  altitudeDeg = 45,
+  zFactor = 1.5
+): { elevationM: number; slopeDeg: number; aspectDeg: number; hillshade: number } {
+  const { cols, rows, bbox, values } = grid;
+  const c = Math.max(0, Math.min(cols - 1, col));
+  const r = Math.max(0, Math.min(rows - 1, row));
+  const cL = Math.max(0, c - 1);
+  const cR = Math.min(cols - 1, c + 1);
+  const rU = Math.max(0, r - 1);
+  const rD = Math.min(rows - 1, r + 1);
+
+  const midLat = (bbox.minLat + bbox.maxLat) / 2;
+  const cellLonDeg = (bbox.maxLon - bbox.minLon) / Math.max(1, cols - 1);
+  const cellLatDeg = (bbox.maxLat - bbox.minLat) / Math.max(1, rows - 1);
+  const dxM = Math.max(0.5, cellLonDeg * Math.max(1, cR - cL) * 111320 * Math.cos((midLat * Math.PI) / 180));
+  const dyM = Math.max(0.5, cellLatDeg * Math.max(1, rD - rU) * 110975);
+
+  const zC = values[r * cols + c];
+  const zW = values[r * cols + cL];
+  const zE = values[r * cols + cR];
+  const zN = values[rU * cols + c];
+  const zS = values[rD * cols + c];
+
+  const dzdx = ((zE - zW) / dxM) * zFactor;
+  const dzdy = ((zN - zS) / dyM) * zFactor;
+
+  const slopeRad = Math.atan(Math.sqrt(dzdx * dzdx + dzdy * dzdy));
+  let aspectRad = Math.atan2(dzdy, -dzdx);
+  if (aspectRad < 0) aspectRad += Math.PI * 2;
+
+  const zenithRad = ((90 - altitudeDeg) * Math.PI) / 180;
+  const azRad = ((360 - azimuthDeg + 90) * Math.PI) / 180;
+
+  const shade =
+    Math.cos(zenithRad) * Math.cos(slopeRad) +
+    Math.sin(zenithRad) * Math.sin(slopeRad) * Math.cos(azRad - aspectRad);
+
+  return {
+    elevationM: zC,
+    slopeDeg: (slopeRad * 180) / Math.PI,
+    aspectDeg: (aspectRad * 180) / Math.PI,
+    hillshade: Math.max(0, Math.min(255, Math.round(shade * 255))),
+  };
+}
+
+/** Compute slope (deg), aspect (deg 0-360), and hillshade (0-255) at a point (offline fallback) */
 export function computeTerrainDerivatives(
   lon: number,
   lat: number,
@@ -250,7 +608,6 @@ function stitchSegments(segments: Array<[LonLat, LonLat]>): LonLat[][] {
     used[i] = 1;
     const line: LonLat[] = [segments[i][0], segments[i][1]];
 
-    // Extend forward
     let growing = true;
     while (growing) {
       growing = false;
@@ -266,7 +623,6 @@ function stitchSegments(segments: Array<[LonLat, LonLat]>): LonLat[][] {
       }
     }
 
-    // Extend backward
     growing = true;
     while (growing) {
       growing = false;
@@ -290,8 +646,8 @@ function stitchSegments(segments: Array<[LonLat, LonLat]>): LonLat[][] {
 }
 
 /**
- * Marching Squares Contour Generator (USGS 1m 3DEP pipeline)
- * Returns GeoFeature[] LineStrings with elevation_m, elevation_ft, and contour_type ('Index' | 'Intermediate')
+ * Marching Squares Contour Generator pulling real USGS 3DEP 1m/bare-earth DEM GeoTIFF grids.
+ * Returns GeoFeature[] LineStrings with elevation_m, elevation_ft, and contour_type ('Index' | 'Intermediate').
  */
 export async function generateContours3DEP(req: ContourRequest): Promise<{
   features: GeoFeature[];
@@ -303,13 +659,13 @@ export async function generateContours3DEP(req: ContourRequest): Promise<{
   const intervalM = req.intervalUnit === 'ft' ? req.intervalValue * 0.3048 : req.intervalValue;
   const safeIntervalM = Math.max(0.5, intervalM);
 
-  // Adaptive grid resolution keeping contours crisp and fast
-  const cols = 68;
-  const rows = 54;
+  // High-resolution DEM grid (112x92 fits neatly inside a single 128x128 USGS Float32 TIFF tile!)
+  const cols = 112;
+  const rows = 92;
   const grid = await sampleElevationGrid(req.bbox, cols, rows, req.useLive3DEP);
 
   const startLevel = Math.ceil(grid.minM / safeIntervalM) * safeIntervalM;
-  const maxLevels = 65;
+  const maxLevels = 80;
   const stepCount = Math.min(maxLevels, Math.floor((grid.maxM - startLevel) / safeIntervalM) + 1);
   const actualIntervalM =
     (grid.maxM - startLevel) / Math.max(1, stepCount) > safeIntervalM * 1.15
@@ -348,7 +704,6 @@ export async function generateContours3DEP(req: ContourRequest): Promise<{
           return Math.abs(denom) < 1e-6 ? 0.5 : (level - v1) / denom;
         };
 
-        // Edge midpoints: top(0), right(1), bottom(2), left(3)
         const top: LonLat = [toLon(c + interp(tl, tr)), toLat(r)];
         const right: LonLat = [toLon(c + 1), toLat(r + interp(tr, br))];
         const bottom: LonLat = [toLon(c + interp(bl, br)), toLat(r + 1)];
@@ -427,15 +782,19 @@ export async function generateContours3DEP(req: ContourRequest): Promise<{
   };
 }
 
-/** Sample elevation profile + line-of-sight visibility between two coordinates */
-export function computeElevationProfile(start: LonLat, end: LonLat, samples = 48): ProfileSample[] {
+function buildProfileSamplesFromSampler(
+  start: LonLat,
+  end: LonLat,
+  samples: number,
+  sampleElev: (lon: number, lat: number) => number
+): ProfileSample[] {
   const result: ProfileSample[] = [];
   const dLat = (end[1] - start[1]) * 110975;
   const dLon = (end[0] - start[0]) * 111320 * Math.cos(((start[1] + end[1]) * Math.PI) / 360);
   const totalDistM = Math.hypot(dLon, dLat);
 
-  const zStart = sampleSyntheticElevationM(start[0], start[1]) + 2.0; // 2m observer height
-  const zEnd = sampleSyntheticElevationM(end[0], end[1]) + 2.0;
+  const zStart = sampleElev(start[0], start[1]) + 2.0; // 2m observer height
+  const zEnd = sampleElev(end[0], end[1]) + 2.0;
 
   let maxSlopeAngle = -Infinity;
 
@@ -444,7 +803,7 @@ export function computeElevationProfile(start: LonLat, end: LonLat, samples = 48
     const lon = start[0] + (end[0] - start[0]) * t;
     const lat = start[1] + (end[1] - start[1]) * t;
     const distM = totalDistM * t;
-    const elevM = sampleSyntheticElevationM(lon, lat);
+    const elevM = sampleElev(lon, lat);
     const losHeightM = zStart + (zEnd - zStart) * t;
 
     let visibleFromStart = true;
@@ -469,4 +828,31 @@ export function computeElevationProfile(start: LonLat, end: LonLat, samples = 48
   }
 
   return result;
+}
+
+/** Synchronous elevation profile fallback */
+export function computeElevationProfile(start: LonLat, end: LonLat, samples = 48): ProfileSample[] {
+  return buildProfileSamplesFromSampler(start, end, samples, sampleSyntheticElevationM);
+}
+
+/** Live USGS 3DEP 1m/bare-earth DEM elevation profile + line-of-sight visibility */
+export async function computeElevationProfileLive(
+  start: LonLat,
+  end: LonLat,
+  samples = 48,
+  offlineMode = false
+): Promise<{ samples: ProfileSample[]; source: ElevationGrid['source'] }> {
+  const padLon = Math.max(0.0005, Math.abs(end[0] - start[0]) * 0.1);
+  const padLat = Math.max(0.0005, Math.abs(end[1] - start[1]) * 0.1);
+  const bbox: BBox = {
+    minLon: Math.min(start[0], end[0]) - padLon,
+    maxLon: Math.max(start[0], end[0]) + padLon,
+    minLat: Math.min(start[1], end[1]) - padLat,
+    maxLat: Math.max(start[1], end[1]) + padLat,
+  };
+  const grid = await sampleElevationGrid(bbox, 64, 64, !offlineMode);
+  const pts = buildProfileSamplesFromSampler(start, end, samples, (lon, lat) =>
+    sampleGridElevationM(grid, lon, lat)
+  );
+  return { samples: pts, source: grid.source };
 }

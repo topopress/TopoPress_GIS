@@ -153,7 +153,6 @@
           placeholder="Paste Dropbox share link (dl=0 auto-normalized to raw=1) or manifest JSON URL..."
         />
         <button id="loadBtn" class="primary" type="button">Load Manifest</button>
-        <button id="demoBtn" type="button">Load Sample Project</button>
         <button id="fitBtn" type="button">Zoom to Extent</button>
       </header>
 
@@ -211,22 +210,32 @@
       const BASEMAPS = {
         usgsTopo: L.tileLayer('https://basemap.nationalmap.gov/arcgis/rest/services/USGSTopo/MapServer/tile/{z}/{y}/{x}', {
           attribution: 'USGS US Topo',
+          maxNativeZoom: 16,
+          maxZoom: 22,
         }),
         usgsImagery: L.tileLayer('https://basemap.nationalmap.gov/arcgis/rest/services/USGSImageryOnly/MapServer/tile/{z}/{y}/{x}', {
           attribution: 'USGS NAIP / Imagery',
+          maxNativeZoom: 16,
+          maxZoom: 22,
         }),
         usgsHillshade: L.tileLayer('https://basemap.nationalmap.gov/arcgis/rest/services/USGSShadedReliefOnly/MapServer/tile/{z}/{y}/{x}', {
           attribution: 'USGS 3DEP Hillshade',
+          maxNativeZoom: 16,
+          maxZoom: 22,
         }),
         osm: L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
           attribution: '&copy; OpenStreetMap contributors',
+          maxNativeZoom: 19,
+          maxZoom: 22,
         }),
         cartoDark: L.tileLayer('https://basemaps.cartocdn.com/dark_all/{z}/{x}/{y}.png', {
           attribution: '&copy; CARTO',
+          maxNativeZoom: 19,
+          maxZoom: 22,
         }),
       };
 
-      const map = L.map('map').setView([37.278, -82.102], 13);
+      const map = L.map('map', { maxZoom: 22 }).setView([39.8283, -98.5795], 4);
       let activeBasemap = BASEMAPS.usgsTopo.addTo(map);
       const vectorLayerMap = new Map();
       let combinedBounds = null;
@@ -318,66 +327,18 @@
         }
       }
 
-      const SAMPLE_MANIFEST = {
-        schemaVersion: '1.0',
-        projectName: 'Buchanan County Demo (Grundy, VA)',
-        crs: 'EPSG:26917',
-        center: [-82.102, 37.278],
-        zoom: 13,
-        layers: [
-          {
-            id: 'parcels',
-            name: 'Buchanan Timber Parcels',
-            visible: true,
-            symbology: { strokeColor: '#10b981', fillColor: '#10b981', fillOpacity: 0.24, strokeWidth: 2 },
-            inlineGeoJSON: {
-              type: 'FeatureCollection',
-              features: [
-                {
-                  type: 'Feature',
-                  properties: { parcel_id: 'BUC-104-A', name: 'Big Rock North Tract', acreage: 412.6, zoning: 'Timber' },
-                  geometry: {
-                    type: 'Polygon',
-                    coordinates: [[[-82.133, 37.295], [-82.114, 37.297], [-82.109, 37.287], [-82.126, 37.284], [-82.133, 37.295]]],
-                  },
-                },
-              ],
-            },
-          },
-          {
-            id: 'benchmarks',
-            name: 'USGS Benchmarks',
-            visible: true,
-            symbology: { strokeColor: '#0f172a', fillColor: '#f59e0b', strokeWidth: 2 },
-            inlineGeoJSON: {
-              type: 'FeatureCollection',
-              features: [
-                {
-                  type: 'Feature',
-                  properties: { station_id: 'BM-GRUNDY-01', name: 'Grundy Courthouse Disk', elevation_m: 325.4 },
-                  geometry: { type: 'Point', coordinates: [-82.1018, 37.2782] },
-                },
-              ],
-            },
-          },
-        ],
-      };
-
       document.getElementById('loadBtn').addEventListener('click', () => {
         loadFromUrl(document.getElementById('manifestUrl').value);
       });
-      document.getElementById('demoBtn').addEventListener('click', () => mountManifest(SAMPLE_MANIFEST));
       document.getElementById('fitBtn').addEventListener('click', () => {
         if (combinedBounds && combinedBounds.isValid()) map.fitBounds(combinedBounds, { padding: [24, 24] });
       });
 
-      // Auto-load ?manifest= query parameter if provided, otherwise show sample project
+      // Auto-load ?manifest= query parameter if provided
       const params = new URLSearchParams(window.location.search);
       if (params.get('manifest')) {
         document.getElementById('manifestUrl').value = params.get('manifest');
         loadFromUrl(params.get('manifest'));
-      } else {
-        mountManifest(SAMPLE_MANIFEST);
       }
     </script>
   </body>

@@ -226,7 +226,7 @@ export const Toolbar: React.FC<ToolbarProps> = ({
             [
               { id: '2d', label: '2D Map', icon: Map },
               { id: 'split', label: 'Split', icon: Layers },
-              { id: '3d', label: '3D Globe', icon: Box },
+              { id: '3d', label: '3D Terrain', icon: Box },
             ] as const
           ).map(({ id, label, icon: Icon }) => (
             <button

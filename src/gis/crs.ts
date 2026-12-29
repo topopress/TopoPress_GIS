@@ -177,18 +177,48 @@ export function formatCoordinate(coord: LonLat, crsCode: string): string {
   return `${lat.toFixed(5)}°, ${lon.toFixed(5)}°`;
 }
 
-export function formatGraticuleLabel(val: number, axis: 'lon' | 'lat', crsCode: string): string {
+export function formatGraticuleLabel(
+  val: number,
+  axis: 'lon' | 'lat',
+  crsCode: string,
+  stepDeg?: number,
+  refCoord: LonLat = [0, 0]
+): string {
+  const sampleCoord: LonLat = axis === 'lon' ? [val, refCoord[1]] : [refCoord[0], val];
   if (crsCode === 'EPSG:26917' || crsCode === 'EPSG:32617') {
-    const [e, n] = lonLatToUTM(axis === 'lon' ? [val, 37.28] : [-82.1, val], 17);
+    const [e, n] = lonLatToUTM(sampleCoord, 17);
+    return `${Math.round(axis === 'lon' ? e : n).toLocaleString()}m`;
+  }
+  if (crsCode === 'EPSG:26918') {
+    const [e, n] = lonLatToUTM(sampleCoord, 18);
     return `${Math.round(axis === 'lon' ? e : n).toLocaleString()}m`;
   }
   if (crsCode === 'EPSG:2284') {
-    const [e, n] = lonLatToVAStatePlane(axis === 'lon' ? [val, 37.28] : [-82.1, val]);
+    const [e, n] = lonLatToVAStatePlane(sampleCoord);
     return `${Math.round(axis === 'lon' ? e : n).toLocaleString()}ft`;
   }
   if (crsCode === 'EPSG:3857') {
-    const [x, y] = lonLatToWebMercator(axis === 'lon' ? [val, 37.28] : [-82.1, val]);
+    const [x, y] = lonLatToWebMercator(sampleCoord);
     return `${Math.round(axis === 'lon' ? x : y).toLocaleString()}m`;
+  }
+  const hemi = axis === 'lat' ? (val >= 0 ? 'N' : 'S') : val >= 0 ? 'E' : 'W';
+  const abs = Math.abs(val);
+  if (stepDeg !== undefined && stepDeg >= 1 - 1e-6) {
+    return `${Math.round(abs)}°${hemi}`;
+  }
+  if (stepDeg !== undefined && stepDeg >= 1 / 60 - 1e-7) {
+    const totalMin = Math.round(abs * 60);
+    const d = Math.floor(totalMin / 60);
+    const m = totalMin % 60;
+    return m === 0 ? `${d}°${hemi}` : `${d}°${String(m).padStart(2, '0')}'${hemi}`;
+  }
+  if (stepDeg !== undefined && stepDeg >= 1 / 3600 - 1e-8) {
+    const totalSec = Math.round(abs * 3600);
+    const d = Math.floor(totalSec / 3600);
+    const rem = totalSec % 3600;
+    const m = Math.floor(rem / 60);
+    const s = rem % 60;
+    return `${d}°${String(m).padStart(2, '0')}'${String(s).padStart(2, '0')}"${hemi}`;
   }
   return formatDMS(val, axis === 'lat');
 }

@@ -304,17 +304,24 @@ export function parseImportedVectorFile(filename: string, text: string): GISLaye
     placemarks.forEach((pm, idx) => {
       const name = pm.querySelector('name')?.textContent?.trim() ?? `Placemark ${idx + 1}`;
       const coordText = pm.querySelector('coordinates')?.textContent?.trim() ?? '';
-      const pts: LonLat[] = coordText
+      const rawCoords = coordText
         .split(/\s+/)
         .map((c) => c.split(',').map(Number))
-        .filter((arr) => arr.length >= 2 && Number.isFinite(arr[0]) && Number.isFinite(arr[1]))
-        .map((arr) => [arr[0], arr[1]]);
+        .filter((arr) => arr.length >= 2 && Number.isFinite(arr[0]) && Number.isFinite(arr[1]));
+      const pts: LonLat[] = rawCoords.map((arr) =>
+        arr.length >= 3 && Number.isFinite(arr[2]) ? ([arr[0], arr[1], arr[2]] as unknown as LonLat) : [arr[0], arr[1]]
+      );
+      const zVals = rawCoords.filter((arr) => arr.length >= 3 && Number.isFinite(arr[2]) && arr[2] !== 0).map((a) => a[2]);
+      const baseProps: Record<string, string | number> =
+        zVals.length > 0
+          ? { name, elevation_m: Number((zVals.reduce((s, v) => s + v, 0) / zVals.length).toFixed(2)) }
+          : { name };
       if (pts.length === 1) {
-        features.push({ id: `kml-${idx + 1}`, geometry: { type: 'Point', coordinates: pts[0] }, properties: { name } });
+        features.push({ id: `kml-${idx + 1}`, geometry: { type: 'Point', coordinates: pts[0] }, properties: baseProps });
       } else if (pm.querySelector('Polygon') && pts.length >= 3) {
-        features.push({ id: `kml-${idx + 1}`, geometry: { type: 'Polygon', coordinates: [pts] }, properties: { name } });
+        features.push({ id: `kml-${idx + 1}`, geometry: { type: 'Polygon', coordinates: [pts] }, properties: baseProps });
       } else if (pts.length >= 2) {
-        features.push({ id: `kml-${idx + 1}`, geometry: { type: 'LineString', coordinates: pts }, properties: { name } });
+        features.push({ id: `kml-${idx + 1}`, geometry: { type: 'LineString', coordinates: pts }, properties: baseProps });
       }
     });
   } else if (lower.endsWith('.gpx')) {
@@ -324,24 +331,47 @@ export function parseImportedVectorFile(filename: string, text: string): GISLaye
     wpts.forEach((w, idx) => {
       const lat = Number(w.getAttribute('lat'));
       const lon = Number(w.getAttribute('lon'));
+      const ele = Number(w.querySelector('ele')?.textContent ?? NaN);
       if (Number.isFinite(lat) && Number.isFinite(lon)) {
+        const props: Record<string, string | number> = {
+          name: w.querySelector('name')?.textContent ?? `Waypoint ${idx + 1}`,
+        };
+        if (Number.isFinite(ele)) props.elevation_m = Number(ele.toFixed(2));
         features.push({
           id: `gpx-wpt-${idx + 1}`,
-          geometry: { type: 'Point', coordinates: [lon, lat] },
-          properties: { name: w.querySelector('name')?.textContent ?? `Waypoint ${idx + 1}` },
+          geometry: {
+            type: 'Point',
+            coordinates: Number.isFinite(ele) ? ([lon, lat, ele] as unknown as LonLat) : [lon, lat],
+          },
+          properties: props,
         });
       }
     });
     const trks = Array.from(doc.querySelectorAll('trk'));
     trks.forEach((t, idx) => {
-      const pts: LonLat[] = Array.from(t.querySelectorAll('trkpt'))
-        .map((pt) => [Number(pt.getAttribute('lon')), Number(pt.getAttribute('lat'))] as LonLat)
-        .filter(([lon, lat]) => Number.isFinite(lon) && Number.isFinite(lat));
+      const trkPts = Array.from(t.querySelectorAll('trkpt'))
+        .map((pt) => {
+          const lon = Number(pt.getAttribute('lon'));
+          const lat = Number(pt.getAttribute('lat'));
+          const ele = Number(pt.querySelector('ele')?.textContent ?? NaN);
+          return { lon, lat, ele };
+        })
+        .filter((p) => Number.isFinite(p.lon) && Number.isFinite(p.lat));
+      const pts: LonLat[] = trkPts.map((p) =>
+        Number.isFinite(p.ele) ? ([p.lon, p.lat, p.ele] as unknown as LonLat) : [p.lon, p.lat]
+      );
+      const eles = trkPts.filter((p) => Number.isFinite(p.ele)).map((p) => p.ele);
+      const props: Record<string, string | number> = {
+        name: t.querySelector('name')?.textContent ?? `GPS Track ${idx + 1}`,
+      };
+      if (eles.length > 0) {
+        props.elevation_m = Number((eles.reduce((s, v) => s + v, 0) / eles.length).toFixed(2));
+      }
       if (pts.length >= 2) {
         features.push({
           id: `gpx-trk-${idx + 1}`,
           geometry: { type: 'LineString', coordinates: pts },
-          properties: { name: t.querySelector('name')?.textContent ?? `GPS Track ${idx + 1}` },
+          properties: props,
         });
       }
     });
@@ -357,7 +387,9 @@ export function parseImportedVectorFile(filename: string, text: string): GISLaye
         const cols = line.split(',').map((c) => c.trim().replace(/^"|"$/g, ''));
         const props: Record<string, string | number> = {};
         headers.forEach((h, i) => {
-          props[h] = cols[i] ?? '';
+          const rawVal = cols[i] ?? '';
+          const numVal = rawVal !== '' ? Number(rawVal) : NaN;
+          props[h] = Number.isFinite(numVal) ? numVal : rawVal;
         });
         if (lonIdx >= 0 && latIdx >= 0) {
           const lon = Number(cols[lonIdx]);
@@ -366,11 +398,18 @@ export function parseImportedVectorFile(filename: string, text: string): GISLaye
             features.push({ id: `csv-${idx + 1}`, geometry: { type: 'Point', coordinates: [lon, lat] }, properties: props });
           }
         } else if (wktIdx >= 0 && cols[wktIdx]) {
-          const m = cols[wktIdx].match(/POINT\s*\(\s*([-\d.]+)\s+([-\d.]+)\s*\)/i);
+          const m = cols[wktIdx].match(/POINT\s*(?:Z\s*)?\(\s*([-\d.]+)\s+([-\d.]+)(?:\s+([-\d.]+))?\s*\)/i);
           if (m) {
+            const z = m[3] !== undefined ? Number(m[3]) : NaN;
+            if (Number.isFinite(z)) props.elevation_m = z;
             features.push({
               id: `csv-${idx + 1}`,
-              geometry: { type: 'Point', coordinates: [Number(m[1]), Number(m[2])] },
+              geometry: {
+                type: 'Point',
+                coordinates: Number.isFinite(z)
+                  ? ([Number(m[1]), Number(m[2]), z] as unknown as LonLat)
+                  : [Number(m[1]), Number(m[2])],
+              },
               properties: props,
             });
           }

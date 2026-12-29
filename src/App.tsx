@@ -14,19 +14,18 @@ import type {
   GISLayer,
   LonLat,
   MapTool,
+  ProfilePoint,
   ProfileSample,
   ViewportMode,
   WebProjectManifest,
 } from './gis/types';
 import {
-  BUCHANAN_CENTER,
-  BUCHANAN_DEFAULT_ZOOM,
-  createInitialBuchananLayers,
+  DEFAULT_MAP_CENTER,
+  DEFAULT_MAP_ZOOM,
   DEFAULT_SETTINGS,
-  SAMPLE_BOOKMARKS,
 } from './gis/sampleProject';
 import { formatCoordinate, zoomToScaleDenominator } from './gis/crs';
-import { computeElevationProfile, sampleSyntheticElevationM } from './gis/elevation';
+import { computeElevationProfileLive, sampleSyntheticElevationM } from './gis/elevation';
 import {
   bufferFeature,
   clipFeaturesToBBox,
@@ -38,12 +37,16 @@ import {
 } from './gis/geoprocessing';
 import {
   buildWebProjectManifest,
+  exportKMZBlob,
+  layersToKML,
+  layerToCSVWKT,
+  layerToGeoJSON,
   parseImportedVectorFile,
   triggerBrowserDownload,
 } from './gis/formats';
 import { MenuBar, type MenuGroupSpec } from './components/MenuBar';
 import { Toolbar } from './components/Toolbar';
-import { LayerPanel } from './components/LayerPanel';
+import { LayerPanel, type LayerExportFormat } from './components/LayerPanel';
 import { InspectorPanel } from './components/InspectorPanel';
 import { AttributeTableDock } from './components/AttributeTableDock';
 import { MapCanvas2D } from './components/MapCanvas2D';
@@ -54,6 +57,8 @@ import { PrintComposerModal } from './components/PrintComposerModal';
 import { ExportDialogModal } from './components/ExportDialogModal';
 import { SettingsModal } from './components/SettingsModal';
 import { WebViewerModal } from './components/WebViewerModal';
+import { LayerPropertiesModal } from './components/LayerPropertiesModal';
+import { TerrainProfileModal } from './components/TerrainProfileModal';
 
 const SETTINGS_STORAGE_KEY = 'topopress-gis-settings-v1';
 
@@ -78,39 +83,45 @@ function loadSavedSettings(): AppSettings {
 }
 
 export default function App() {
-  const [projectName, setProjectName] = useState('Buchanan County, VA — 3DEP Topo');
+  const [projectName, setProjectName] = useState('Untitled Project');
   const [settings, setSettings] = useState<AppSettings>(loadSavedSettings);
   const [customCrsList, setCustomCrsList] = useState<CRSDefinition[]>([]);
 
-  // Layer stack + Undo/Redo history
-  const [layers, setLayers] = useState<GISLayer[]>(() => createInitialBuchananLayers());
+  // Layer stack + Undo/Redo history (starts clean with no preloaded datasets)
+  const [layers, setLayers] = useState<GISLayer[]>([]);
   const [undoStack, setUndoStack] = useState<GISLayer[][]>([]);
   const [redoStack, setRedoStack] = useState<GISLayer[][]>([]);
+  const [bookmarks, setBookmarks] = useState<Bookmark[]>([]);
 
-  const [activeLayerId, setActiveLayerId] = useState<string | null>('layer-parcels');
+  const [activeLayerId, setActiveLayerId] = useState<string | null>(null);
   const [attributeLayerId, setAttributeLayerId] = useState<string | null>(null);
   const [selectedFeatureIds, setSelectedFeatureIds] = useState<Set<string>>(new Set());
 
   // Viewport & 3D state
-  const [center, setCenter] = useState<LonLat>(BUCHANAN_CENTER);
-  const [zoom, setZoom] = useState<number>(BUCHANAN_DEFAULT_ZOOM);
+  const [center, setCenter] = useState<LonLat>(DEFAULT_MAP_CENTER);
+  const [zoom, setZoom] = useState<number>(DEFAULT_MAP_ZOOM);
   const [viewportMode, setViewportMode] = useState<ViewportMode>('2d');
-  const [verticalExaggeration, setVerticalExaggeration] = useState<number>(1.8);
+  const [verticalExaggeration, setVerticalExaggeration] = useState<number>(1.0);
   const [activeTool, setActiveTool] = useState<MapTool>('pan');
   const [activeBookmark, setActiveBookmark] = useState<Bookmark | null>(null);
 
   // Cursor & Terrain Analysis state
-  const [cursorCoord, setCursorCoord] = useState<LonLat>(BUCHANAN_CENTER);
+  const [cursorCoord, setCursorCoord] = useState<LonLat>(DEFAULT_MAP_CENTER);
   const [cursorElevM, setCursorElevM] = useState<number>(() =>
-    sampleSyntheticElevationM(BUCHANAN_CENTER[0], BUCHANAN_CENTER[1])
+    sampleSyntheticElevationM(DEFAULT_MAP_CENTER[0], DEFAULT_MAP_CENTER[1])
   );
   const [profileLine, setProfileLine] = useState<[LonLat, LonLat] | null>(null);
   const [profileSamples, setProfileSamples] = useState<ProfileSample[]>([]);
+  const [profilePoints, setProfilePoints] = useState<ProfilePoint[]>([]);
+  const [hoveredProfilePoint, setHoveredProfilePoint] = useState<ProfileSample | null>(null);
+  const [profileSourceLabel, setProfileSourceLabel] = useState<string>('USGS 3DEP 1m DEM');
+  const [showProfileWindow, setShowProfileWindow] = useState(false);
   const [contourDrawnBBox, setContourDrawnBBox] = useState<BBox | null>(null);
   const [failedTilesCount, setFailedTilesCount] = useState(0);
   const [toast, setToast] = useState<string | null>(null);
 
   // Modals
+  const [propertiesLayerId, setPropertiesLayerId] = useState<string | null>(null);
   const [showContourModal, setShowContourModal] = useState(false);
   const [showOnlineModal, setShowOnlineModal] = useState(false);
   const [showPrintModal, setShowPrintModal] = useState(false);
@@ -278,30 +289,110 @@ export default function App() {
     notify('Removed layer');
   };
 
+  const fitToBBox = useCallback((bb: BBox) => {
+    setCenter([(bb.minLon + bb.maxLon) / 2, (bb.minLat + bb.maxLat) / 2]);
+    const span = Math.max(bb.maxLon - bb.minLon, bb.maxLat - bb.minLat, 0.01);
+    setZoom(Math.max(2.5, Math.min(16, Number((13.4 - Math.log2(span / 0.06)).toFixed(2)))));
+  }, []);
+
   const handleZoomToLayer = (id: string) => {
     const l = layers.find((x) => x.id === id);
     if (!l) return;
     if (l.kind === 'vector' && l.features && l.features.length > 0) {
       const bb = computeFeaturesBBox(l.features);
       if (bb) {
-        setCenter([(bb.minLon + bb.maxLon) / 2, (bb.minLat + bb.maxLat) / 2]);
-        const span = Math.max(bb.maxLon - bb.minLon, bb.maxLat - bb.minLat, 0.01);
-        setZoom(Math.max(10, Math.min(16, Number((13.4 - Math.log2(span / 0.06)).toFixed(2)))));
+        fitToBBox(bb);
         return;
       }
     }
-    setCenter(BUCHANAN_CENTER);
-    setZoom(BUCHANAN_DEFAULT_ZOOM);
+    if (l.bounds) {
+      fitToBBox(l.bounds);
+      return;
+    }
+    setCenter(DEFAULT_MAP_CENTER);
+    setZoom(DEFAULT_MAP_ZOOM);
+  };
+
+  const handleZoomFullExtent = () => {
+    const allFeatures = layers.flatMap((l) => (l.kind === 'vector' ? l.features ?? [] : []));
+    const featBBox = allFeatures.length > 0 ? computeFeaturesBBox(allFeatures) : null;
+    const bounded = layers.map((l) => l.bounds).filter((b): b is BBox => Boolean(b));
+    if (!featBBox && bounded.length === 0) {
+      setCenter(DEFAULT_MAP_CENTER);
+      setZoom(DEFAULT_MAP_ZOOM);
+      return;
+    }
+    const boxes = [...(featBBox ? [featBBox] : []), ...bounded];
+    fitToBBox({
+      minLon: Math.min(...boxes.map((b) => b.minLon)),
+      maxLon: Math.max(...boxes.map((b) => b.maxLon)),
+      minLat: Math.min(...boxes.map((b) => b.minLat)),
+      maxLat: Math.max(...boxes.map((b) => b.maxLat)),
+    });
+  };
+
+  const handleAddBookmark = () => {
+    const bm: Bookmark = {
+      id: `bm-${Date.now()}`,
+      name: `Bookmark ${bookmarks.length + 1}`,
+      center: [...center] as LonLat,
+      zoom,
+      pitch3D: 48,
+      heading3D: 315,
+      description: `${center[1].toFixed(4)}°, ${center[0].toFixed(4)}° · z${zoom.toFixed(1)}`,
+    };
+    setBookmarks((prev) => [bm, ...prev]);
+    notify(`Saved bookmark "${bm.name}"`);
+  };
+
+  const handleDeleteBookmark = (id: string) => {
+    setBookmarks((prev) => prev.filter((b) => b.id !== id));
+    if (activeBookmark?.id === id) setActiveBookmark(null);
   };
 
   const handleAddFeature = (layerId: string, feature: GeoFeature) => {
-    commitLayers((prev) =>
-      prev.map((l) =>
-        l.id === layerId ? { ...l, features: [...(l.features ?? []), feature] } : l
-      )
-    );
+    const hasExisting = layerId !== '' && layers.some((l) => l.id === layerId);
+    if (hasExisting) {
+      commitLayers((prev) =>
+        prev.map((l) =>
+          l.id === layerId ? { ...l, features: [...(l.features ?? []), feature] } : l
+        )
+      );
+      setSelectedFeatureIds(new Set([feature.id]));
+      notify(`Added ${feature.geometry.type} to layer`);
+      return;
+    }
+
+    const gType = feature.geometry.type;
+    const color = gType === 'Point' ? '#f59e0b' : gType === 'LineString' ? '#38bdf8' : '#10b981';
+    const newLayer: GISLayer = {
+      id: `digitized-${Date.now()}`,
+      name: gType === 'Point' ? 'Digitized Points' : gType === 'LineString' ? 'Digitized Lines' : 'Digitized Polygons',
+      kind: 'vector',
+      group: 'Digitizing',
+      visible: true,
+      opacity: 0.9,
+      blendMode: 'source-over',
+      crs: settings.defaultCrs,
+      format: 'Memory Vector',
+      geometryType: gType,
+      features: [feature],
+      symbology: {
+        mode: 'single',
+        strokeColor: gType === 'Point' ? '#0f172a' : color,
+        fillColor: color,
+        fillOpacity: gType === 'Polygon' ? 0.24 : 1,
+        strokeWidth: 2,
+        pointRadius: 5,
+        labelField: 'name',
+        showLabels: false,
+        rules: [],
+      },
+    };
+    commitLayers((prev) => [newLayer, ...prev]);
+    setActiveLayerId(newLayer.id);
     setSelectedFeatureIds(new Set([feature.id]));
-    notify(`Added ${feature.geometry.type} to layer`);
+    notify(`Created "${newLayer.name}" and added ${gType}`);
   };
 
   const handleUpdateFeatureVertex = (
@@ -528,6 +619,7 @@ export default function App() {
       center,
       zoom,
       layers,
+      bookmarks,
     };
     triggerBrowserDownload(
       new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' }),
@@ -545,9 +637,11 @@ export default function App() {
         const data = JSON.parse(String(reader.result));
         if (Array.isArray(data.layers)) {
           setLayers(data.layers);
+          setActiveLayerId(data.layers[0]?.id ?? null);
           if (data.projectName) setProjectName(data.projectName);
           if (Array.isArray(data.center)) setCenter(data.center);
           if (typeof data.zoom === 'number') setZoom(data.zoom);
+          if (Array.isArray(data.bookmarks)) setBookmarks(data.bookmarks);
           notify(`Opened project "${data.projectName ?? file.name}"`);
         }
       } catch {
@@ -557,6 +651,133 @@ export default function App() {
     reader.readAsText(file);
     e.target.value = '';
   };
+
+  // Single-layer export triggered from LayerPanel right-click menu
+  const handleExportSingleLayer = useCallback(
+    async (id: string, format: LayerExportFormat) => {
+      const layer = layers.find((l) => l.id === id);
+      if (!layer) return;
+      const slug =
+        layer.name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'layer';
+
+      if (format === 'dialog') {
+        setExportModalTab('formats');
+        return;
+      }
+      if (format === 'layer-json') {
+        triggerBrowserDownload(
+          new Blob([JSON.stringify(layer, null, 2)], { type: 'application/json' }),
+          `${slug}.layer.json`
+        );
+        notify(`Exported layer definition "${slug}.layer.json"`);
+        return;
+      }
+      if (format === 'geojson') {
+        const fc = layerToGeoJSON(layer);
+        triggerBrowserDownload(
+          new Blob([JSON.stringify(fc, null, 2)], { type: 'application/geo+json' }),
+          `${slug}.geojson`
+        );
+        notify(`Exported "${layer.name}" as GeoJSON (${fc.features.length} features)`);
+      } else if (format === 'kml') {
+        const kml = layersToKML([layer], layer.name);
+        triggerBrowserDownload(
+          new Blob([kml], { type: 'application/vnd.google-earth.kml+xml' }),
+          `${slug}.kml`
+        );
+        notify(`Exported "${layer.name}" as KML`);
+      } else if (format === 'kmz') {
+        const blob = await exportKMZBlob([layer], layer.name);
+        triggerBrowserDownload(blob, `${slug}.kmz`);
+        notify(`Exported "${layer.name}" as KMZ`);
+      } else if (format === 'csv-wkt') {
+        const csv = layerToCSVWKT(layer);
+        triggerBrowserDownload(
+          new Blob([csv], { type: 'text/csv;charset=utf-8' }),
+          `${slug}.csv`
+        );
+        notify(`Exported "${layer.name}" as CSV / WKT`);
+      }
+    },
+    [layers, notify]
+  );
+
+  // Save Terrain Profile stations (Start, Placed Points, End) as a permanent Point vector layer
+  const handleSaveProfilePointsAsLayer = useCallback(() => {
+    if (profileSamples.length < 2) return;
+    const first = profileSamples[0];
+    const last = profileSamples[profileSamples.length - 1];
+    const sorted = [...profilePoints].sort((a, b) => a.distanceM - b.distanceM);
+
+    const features: GeoFeature[] = [
+      {
+        id: `prof-start-${Date.now()}`,
+        geometry: { type: 'Point', coordinates: [first.lon, first.lat] },
+        properties: {
+          station: 'A (Start)',
+          name: 'Profile Start',
+          distance_m: 0,
+          elevation_m: Number(first.elevationM.toFixed(2)),
+        },
+      },
+      ...sorted.map((pt, idx) => ({
+        id: `prof-pt-${idx}-${Date.now()}`,
+        geometry: { type: 'Point' as const, coordinates: [pt.lon, pt.lat] as LonLat },
+        properties: {
+          station: `P${idx + 1}`,
+          name: pt.name || `Point ${idx + 1}`,
+          distance_m: Number(pt.distanceM.toFixed(1)),
+          elevation_m: Number(pt.elevationM.toFixed(2)),
+        },
+      })),
+      {
+        id: `prof-end-${Date.now()}`,
+        geometry: { type: 'Point', coordinates: [last.lon, last.lat] },
+        properties: {
+          station: 'B (End)',
+          name: 'Profile End',
+          distance_m: Number(last.distanceM.toFixed(1)),
+          elevation_m: Number(last.elevationM.toFixed(2)),
+        },
+      },
+    ];
+
+    const newLayer: GISLayer = {
+      id: `profile-pts-${Date.now()}`,
+      name: `Profile Points (${features.length})`,
+      kind: 'vector',
+      group: 'Analysis Outputs',
+      visible: true,
+      opacity: 1,
+      blendMode: 'source-over',
+      crs: settings.defaultCrs,
+      format: 'Profile Stations',
+      geometryType: 'Point',
+      features,
+      symbology: {
+        mode: 'single',
+        strokeColor: '#0284c7',
+        fillColor: '#38bdf8',
+        fillOpacity: 0.9,
+        strokeWidth: 2,
+        pointRadius: 5,
+        labelField: 'name',
+        showLabels: true,
+        rules: [],
+      },
+    };
+    commitLayers((prev) => [newLayer, ...prev]);
+    setActiveLayerId(newLayer.id);
+    notify(`Saved ${features.length} profile points to layer "${newLayer.name}"`);
+  }, [profileSamples, profilePoints, settings.defaultCrs, commitLayers, notify]);
+
+  const handleClearProfile = useCallback(() => {
+    setProfileLine(null);
+    setProfileSamples([]);
+    setProfilePoints([]);
+    setHoveredProfilePoint(null);
+    setShowProfileWindow(false);
+  }, []);
 
   // Global keyboard shortcuts honoring user Settings
   useEffect(() => {
@@ -608,14 +829,24 @@ export default function App() {
       label: 'File',
       items: [
         {
-          id: 'new-demo',
-          label: 'Reset Buchanan County Demo',
+          id: 'new-empty',
+          label: 'New Empty Project',
           onClick: () => {
-            setLayers(createInitialBuchananLayers());
-            setCenter(BUCHANAN_CENTER);
-            setZoom(BUCHANAN_DEFAULT_ZOOM);
+            setProjectName('Untitled Project');
+            setLayers([]);
+            setBookmarks([]);
+            setUndoStack([]);
+            setRedoStack([]);
+            setActiveLayerId(null);
+            setAttributeLayerId(null);
+            setActiveBookmark(null);
+            setProfileLine(null);
+            setProfileSamples([]);
+            setContourDrawnBBox(null);
+            setCenter(DEFAULT_MAP_CENTER);
+            setZoom(DEFAULT_MAP_ZOOM);
             setSelectedFeatureIds(new Set());
-            notify('Restored Buchanan County 3DEP sample project');
+            notify('Started new empty project');
           },
         },
         { id: 'open-proj', label: 'Open Project (.json)...', onClick: () => projectInputRef.current?.click() },
@@ -650,7 +881,7 @@ export default function App() {
       items: [
         { id: 'mode-2d', label: '2D Map Canvas', checked: viewportMode === '2d', onClick: () => setViewportMode('2d') },
         { id: 'mode-split', label: '2D / 3D Split View', checked: viewportMode === 'split', onClick: () => setViewportMode('split') },
-        { id: 'mode-3d', label: '3D Terrain & Globe', shortcut: '3', checked: viewportMode === '3d', onClick: () => setViewportMode('3d') },
+        { id: 'mode-3d', label: '3D Terrain', shortcut: '3', checked: viewportMode === '3d', onClick: () => setViewportMode('3d') },
         { id: 'div-v1', label: '', divider: true },
         {
           id: 'dock-layers',
@@ -760,7 +991,9 @@ export default function App() {
             if (dem?.rasterShader) {
               handleUpdateLayer(dem.id, { rasterShader: { ...dem.rasterShader, mode: 'hillshade' } });
               setActiveLayerId(dem.id);
-              notify('3DEP shader set to Multidirectional Hillshade');
+              notify('Terrain shader set to Multidirectional Hillshade');
+            } else {
+              notify('Add a raster elevation layer first via Layer → Add Online Layer');
             }
           },
         },
@@ -772,7 +1005,9 @@ export default function App() {
             if (dem?.rasterShader) {
               handleUpdateLayer(dem.id, { rasterShader: { ...dem.rasterShader, mode: 'hypsometric' } });
               setActiveLayerId(dem.id);
-              notify('3DEP shader set to Hypsometric Relief');
+              notify('Terrain shader set to Hypsometric Relief');
+            } else {
+              notify('Add a raster elevation layer first via Layer → Add Online Layer');
             }
           },
         },
@@ -784,7 +1019,9 @@ export default function App() {
             if (dem?.rasterShader) {
               handleUpdateLayer(dem.id, { rasterShader: { ...dem.rasterShader, mode: 'slope' } });
               setActiveLayerId(dem.id);
-              notify('3DEP shader set to Slope Analysis');
+              notify('Terrain shader set to Slope Analysis');
+            } else {
+              notify('Add a raster elevation layer first via Layer → Add Online Layer');
             }
           },
         },
@@ -796,7 +1033,9 @@ export default function App() {
             if (dem?.rasterShader) {
               handleUpdateLayer(dem.id, { rasterShader: { ...dem.rasterShader, mode: 'aspect' } });
               setActiveLayerId(dem.id);
-              notify('3DEP shader set to Aspect Orientation');
+              notify('Terrain shader set to Aspect Orientation');
+            } else {
+              notify('Add a raster elevation layer first via Layer → Add Online Layer');
             }
           },
         },
@@ -819,7 +1058,7 @@ export default function App() {
           onClick: () => setActiveTool('elevation-profile'),
         },
         { id: 'div-t1', label: '', divider: true },
-        { id: 't-3d', label: 'Open 3D Terrain / Globe View', shortcut: '3', onClick: () => setViewportMode('3d') },
+        { id: 't-3d', label: 'Open 3D Terrain View', shortcut: '3', onClick: () => setViewportMode('3d') },
         { id: 't-split', label: 'Open 2D + 3D Split View', onClick: () => setViewportMode('split') },
       ],
     },
@@ -938,10 +1177,7 @@ export default function App() {
         onOpenSettings={() => setShowSettingsModal(true)}
         onToggleSnap={() => setSettings((s) => ({ ...s, snapEnabled: !s.snapEnabled }))}
         onToggleOffline={() => setSettings((s) => ({ ...s, offlineMode: !s.offlineMode }))}
-        onZoomFullExtent={() => {
-          setCenter(BUCHANAN_CENTER);
-          setZoom(BUCHANAN_DEFAULT_ZOOM);
-        }}
+        onZoomFullExtent={handleZoomFullExtent}
         onVectorOp={handleVectorOp}
       />
 
@@ -960,6 +1196,11 @@ export default function App() {
               onReorderLayers={handleReorderLayers}
               onDeleteLayer={handleDeleteLayer}
               onZoomToLayer={handleZoomToLayer}
+              onEditLayerProperties={(id) => {
+                setActiveLayerId(id);
+                setPropertiesLayerId(id);
+              }}
+              onExportLayer={handleExportSingleLayer}
               onOpenAttributeTable={(id) => {
                 setAttributeLayerId(id);
                 setActiveLayerId(id);
@@ -1034,6 +1275,8 @@ export default function App() {
                   showScaleBar={settings.showScaleBar}
                   showNorthArrow={settings.showNorthArrow}
                   profileLine={profileLine}
+                  profilePoints={profilePoints}
+                  hoveredProfilePoint={hoveredProfilePoint}
                   contourBBoxPreview={contourDrawnBBox}
                   canvasExportRef={canvasExportRef}
                   onCenterZoomChange={(c, z) => {
@@ -1053,10 +1296,27 @@ export default function App() {
                   onSplitLineAt={handleSplitLineAt}
                   onProfileLineComplete={(start, end) => {
                     setProfileLine([start, end]);
-                    setProfileSamples(computeElevationProfile(start, end, 48));
+                    setProfilePoints([]);
+                    setHoveredProfilePoint(null);
+                    setShowProfileWindow(false);
                     setActiveTool('pan');
-                    setSettings((s) => ({ ...s, docks: { ...s.docks, rightInspector: true } }));
-                    notify('Sampled 3DEP terrain profile & line-of-sight');
+                    notify('Sampling live USGS 3DEP elevation profile...');
+                    computeElevationProfileLive(start, end, 96, settings.offlineMode).then(
+                      ({ samples, source }) => {
+                        setProfileSamples(samples);
+                        setProfileSourceLabel(
+                          source === 'USGS-3DEP-1m-Live'
+                            ? 'USGS 3DEP 1m DEM'
+                            : 'Offline Terrain Fallback'
+                        );
+                        setShowProfileWindow(true);
+                        notify(
+                          source === 'USGS-3DEP-1m-Live'
+                            ? 'Loaded live USGS 3DEP 1m DEM profile & line-of-sight'
+                            : 'Loaded terrain profile (offline fallback)'
+                        );
+                      }
+                    );
                   }}
                   onContourBBoxComplete={(bbox) => {
                     setContourDrawnBBox(bbox);
@@ -1076,11 +1336,14 @@ export default function App() {
                   center={center}
                   zoom={zoom}
                   isDarkTheme={settings.theme === 'dark'}
+                  offlineMode={settings.offlineMode}
                   verticalExaggeration={verticalExaggeration}
                   onVerticalExaggerationChange={setVerticalExaggeration}
-                  bookmarks={SAMPLE_BOOKMARKS}
+                  bookmarks={bookmarks}
                   activeBookmark={activeBookmark}
                   profileLine={profileLine}
+                  profilePoints={profilePoints}
+                  hoveredProfilePoint={hoveredProfilePoint}
                   onSelectBookmark={(bm) => {
                     setActiveBookmark(bm);
                     setCenter(bm.center);
@@ -1131,7 +1394,7 @@ export default function App() {
               width={settings.docks.rightInspectorWidth}
               activeLayer={activeLayer}
               selectedFeature={selectedFeatureInfo}
-              bookmarks={SAMPLE_BOOKMARKS}
+              bookmarks={bookmarks}
               profileSamples={profileSamples}
               units={settings.units}
               offlineMode={settings.offlineMode}
@@ -1142,11 +1405,11 @@ export default function App() {
                 setCenter(bm.center);
                 setZoom(bm.zoom);
               }}
+              onAddBookmark={handleAddBookmark}
+              onDeleteBookmark={handleDeleteBookmark}
               onStartProfileTool={() => setActiveTool('elevation-profile')}
-              onClearProfile={() => {
-                setProfileLine(null);
-                setProfileSamples([]);
-              }}
+              onOpenProfileWindow={() => setShowProfileWindow(true)}
+              onClearProfile={handleClearProfile}
               onVectorOp={handleVectorOp}
               onToggleOffline={() => setSettings((s) => ({ ...s, offlineMode: !s.offlineMode }))}
               onCollapse={() =>
@@ -1186,6 +1449,10 @@ export default function App() {
             ·
           </span>
           <span className="whitespace-nowrap">3DEP Elev: {elevDisplay}</span>
+          <span aria-hidden="true" className="text-slate-400">
+            ·
+          </span>
+          <span className="whitespace-nowrap">Zoom: {zoom.toFixed(2)}</span>
           <span aria-hidden="true" className="text-slate-400 hidden md:inline">
             ·
           </span>
@@ -1213,12 +1480,66 @@ export default function App() {
         </div>
       </footer>
 
+      {/* Floating Draggable Terrain LOS Profile Popup Window */}
+      {showProfileWindow && profileSamples.length >= 2 && (
+        <TerrainProfileModal
+          projectName={projectName}
+          samples={profileSamples}
+          points={profilePoints}
+          hoveredPoint={hoveredProfilePoint}
+          units={settings.units}
+          crs={settings.defaultCrs}
+          sourceLabel={profileSourceLabel}
+          onHoverPointChange={setHoveredProfilePoint}
+          onAddPoint={(pt) => setProfilePoints((prev) => [...prev, pt])}
+          onRenamePoint={(id, name) =>
+            setProfilePoints((prev) => prev.map((p) => (p.id === id ? { ...p, name } : p)))
+          }
+          onDeletePoint={(id) => setProfilePoints((prev) => prev.filter((p) => p.id !== id))}
+          onClearPoints={() => setProfilePoints([])}
+          onSavePointsAsLayer={handleSaveProfilePointsAsLayer}
+          onStartNewProfile={() => {
+            setShowProfileWindow(false);
+            setActiveTool('elevation-profile');
+            notify('Click two points on the 2D map to draw a new terrain profile');
+          }}
+          onClearProfile={handleClearProfile}
+          onClose={() => {
+            setHoveredProfilePoint(null);
+            setShowProfileWindow(false);
+          }}
+        />
+      )}
+
+      {/* Layer Properties Modal (opened via Layer Right-Click Menu) */}
+      {propertiesLayerId &&
+        (() => {
+          const targetLayer = layers.find((l) => l.id === propertiesLayerId);
+          if (!targetLayer) return null;
+          return (
+            <LayerPropertiesModal
+              layer={targetLayer}
+              onSave={(id, patch) => {
+                handleUpdateLayer(id, patch);
+                notify(`Updated properties for "${patch.name ?? targetLayer.name}"`);
+              }}
+              onOpenAttributeTable={(id) => {
+                setAttributeLayerId(id);
+                setActiveLayerId(id);
+                setSettings((s) => ({ ...s, docks: { ...s.docks, bottomAttributes: true } }));
+              }}
+              onClose={() => setPropertiesLayerId(null)}
+            />
+          );
+        })()}
+
       {/* Modals */}
       {showContourModal && (
         <ContourModal
           currentViewBBox={currentViewBBox}
           drawnBBox={contourDrawnBBox}
           offlineMode={settings.offlineMode}
+          defaultUnit={settings.units === 'imperial' ? 'ft' : 'm'}
           onRequestDrawBBox={() => {
             setShowContourModal(false);
             setActiveTool('contour-bbox');

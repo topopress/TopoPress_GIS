@@ -1,20 +1,45 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
-import type { Bookmark, GISLayer, LonLat, TerrainShaderMode } from '../gis/types';
-import { computeTerrainDerivatives, sampleSyntheticElevationM } from '../gis/elevation';
+import type {
+  BBox,
+  Bookmark,
+  GISLayer,
+  LonLat,
+  ProfilePoint,
+  ProfileSample,
+  TerrainShaderMode,
+} from '../gis/types';
+import {
+  computeGridDerivatives,
+  sampleElevationGrid,
+  sampleGridElevationM,
+  type ElevationGrid,
+} from '../gis/elevation';
+import {
+  extractFeatureElevationM,
+  getOverlayCapableLayers,
+  layerHasElevationData,
+  renderTerrainOverlayCanvas,
+  resolveFeatureStrokeColor,
+  type TerrainOverlaySelection,
+  type VectorElevationMode,
+} from '../gis/terrainTexture';
 
 interface TerrainViewport3DProps {
   layers: GISLayer[];
   center: LonLat;
   zoom: number;
   isDarkTheme: boolean;
+  offlineMode: boolean;
   verticalExaggeration: number;
   onVerticalExaggerationChange: (v: number) => void;
   bookmarks: Bookmark[];
   activeBookmark: Bookmark | null;
   profileLine: [LonLat, LonLat] | null;
+  profilePoints?: ProfilePoint[];
+  hoveredProfilePoint?: ProfileSample | null;
   onSelectBookmark: (bm: Bookmark) => void;
 }
 
@@ -32,35 +57,125 @@ const isSoftwareGl = (() => {
   }
 })();
 
-const _targetPos = new THREE.Vector3();
-const _targetLook = new THREE.Vector3();
+const DEM_RES_TIERS = [
+  { label: 'Low', size: 48, interp: 'bilinear' as const, hint: '48×48 · Fast for large regional extents' },
+  { label: 'Med', size: 96, interp: 'bilinear' as const, hint: '96×96 · Regional overview' },
+  { label: 'Std', size: 160, interp: 'nearest' as const, hint: '160×160 · Balanced unsmoothed DEM' },
+  { label: 'High', size: 256, interp: 'nearest' as const, hint: '256×256 · High detail 3DEP relief' },
+  { label: 'Ultra', size: 384, interp: 'nearest' as const, hint: '384×384 · Sharp LiDAR terrain features' },
+  { label: 'Full', size: 512, interp: 'nearest' as const, hint: '512×512 · Full native 1m DEM resolution' },
+] as const;
+
+function disposeObject3D(obj: THREE.Object3D): void {
+  obj.traverse((child) => {
+    const mesh = child as THREE.Mesh;
+    if (mesh.geometry) mesh.geometry.dispose();
+    const mat = mesh.material;
+    if (Array.isArray(mat)) {
+      mat.forEach((m) => m.dispose());
+    } else if (mat) {
+      mat.dispose();
+    }
+  });
+}
 
 export const TerrainViewport3D: React.FC<TerrainViewport3DProps> = ({
   layers,
   center,
   zoom,
   isDarkTheme,
+  offlineMode,
   verticalExaggeration,
   onVerticalExaggerationChange,
   bookmarks,
   activeBookmark,
   profileLine,
+  profilePoints = [],
+  hoveredProfilePoint = null,
   onSelectBookmark,
 }) => {
   const mountRef = useRef<HTMLDivElement>(null);
-  const [mode3D, setMode3D] = useState<'terrain' | 'globe'>('terrain');
   const [hudOpen, setHudOpen] = useState(true);
+  const [vectorDrawerOpen, setVectorDrawerOpen] = useState(false);
   const [webglError, setWebglError] = useState<string | null>(null);
+  const [demGrid, setDemGrid] = useState<ElevationGrid | null>(null);
+  const [demLoading, setDemLoading] = useState(false);
+  const [demResTier, setDemResTier] = useState<number>(3); // Default: High (256x256 unsmoothed)
 
+  // Raster / imagery overlay selection
+  const overlayCapableLayers = useMemo(() => getOverlayCapableLayers(layers), [layers]);
+  const vectorLayers = useMemo(() => layers.filter((l) => l.kind === 'vector'), [layers]);
+
+  const [userOverlayChoice, setUserOverlayChoice] = useState<TerrainOverlaySelection | null>(null);
+  const [overlayState, setOverlayState] = useState<{
+    canvas: HTMLCanvasElement;
+    bboxKey: string;
+    label: string;
+  } | null>(null);
+  const [overlayLabel, setOverlayLabel] = useState<string>('Google Imagery');
+  const [overlayLoading, setOverlayLoading] = useState(false);
+
+  // Per-vector-layer 3D visibility & elevation mode ('drape' | 'elevation')
+  const [showVectors3D, setShowVectors3D] = useState(true);
+  const [vectorVisOverride, setVectorVisOverride] = useState<Record<string, boolean>>({});
+  const [vectorElevModes, setVectorElevModes] = useState<Record<string, VectorElevationMode>>({});
+
+  // Resolve effective overlay selection:
+  // - Honor explicit user choice if built-in or still present in loaded layers
+  // - Otherwise default to topmost visible loaded raster/tile layer
+  // - If no raster/tile layers are loaded, default to Google Imagery
+  const effectiveOverlay: TerrainOverlaySelection = useMemo(() => {
+    if (userOverlayChoice) {
+      if (
+        userOverlayChoice === 'google-imagery' ||
+        userOverlayChoice === 'google-hybrid' ||
+        userOverlayChoice === 'dem-shader' ||
+        overlayCapableLayers.some((l) => l.id === userOverlayChoice)
+      ) {
+        return userOverlayChoice;
+      }
+    }
+    const topVisible = overlayCapableLayers.find((l) => l.visible);
+    if (topVisible) return topVisible.id;
+    return 'google-imagery';
+  }, [userOverlayChoice, overlayCapableLayers]);
+
+  const vectorElevationMeta = useMemo(() => {
+    const map: Record<string, boolean> = {};
+    for (const l of vectorLayers) {
+      map[l.id] = layerHasElevationData(l);
+    }
+    return map;
+  }, [vectorLayers]);
+
+  const isVectorVisibleIn3D = (layer: GISLayer): boolean => {
+    if (!showVectors3D) return false;
+    if (layer.id in vectorVisOverride) return vectorVisOverride[layer.id];
+    return layer.visible;
+  };
+
+  const getVectorMode = (layerId: string): VectorElevationMode =>
+    vectorElevModes[layerId] ?? 'drape';
+
+  const setAllVectorModes = (mode: VectorElevationMode) => {
+    const next: Record<string, VectorElevationMode> = {};
+    for (const l of vectorLayers) {
+      next[l.id] = mode;
+    }
+    setVectorElevModes(next);
+  };
+
+  const rendererRef = useRef<THREE.WebGLRenderer | null>(null);
   const sceneRef = useRef<THREE.Scene | null>(null);
   const cameraRef = useRef<THREE.PerspectiveCamera | null>(null);
   const controlsRef = useRef<OrbitControls | null>(null);
   const terrainGroupRef = useRef<THREE.Group | null>(null);
-  const globeGroupRef = useRef<THREE.Group | null>(null);
+  const vectorGroupRef = useRef<THREE.Group | null>(null);
+  const terrainTexRef = useRef<THREE.CanvasTexture | null>(null);
   const requestRenderRef = useRef<() => void>(() => {});
   const flyGoalRef = useRef<{ pos: THREE.Vector3; look: THREE.Vector3 } | null>(null);
 
-  // Extract active raster shader mode for 3D coloring
+  // Extract active raster shader mode for fallback vertex coloring
   const rasterLayer = layers.find((l) => l.kind === 'raster');
   const shaderMode: TerrainShaderMode = rasterLayer?.rasterShader?.mode ?? 'hypsometric';
 
@@ -79,10 +194,11 @@ export const TerrainViewport3D: React.FC<TerrainViewport3DProps> = ({
       setWebglError('WebGL2 context unavailable on this device.');
       return;
     }
+    rendererRef.current = renderer;
 
     renderer.outputColorSpace = THREE.SRGBColorSpace;
     renderer.toneMapping = THREE.ACESFilmicToneMapping;
-    renderer.toneMappingExposure = 1.08;
+    renderer.toneMappingExposure = 1.06;
     renderer.setPixelRatio(isSoftwareGl ? 1 : Math.min(window.devicePixelRatio, 2));
     renderer.shadowMap.enabled = !isSoftwareGl;
     renderer.shadowMap.type = THREE.PCFSoftShadowMap;
@@ -120,10 +236,10 @@ export const TerrainViewport3D: React.FC<TerrainViewport3DProps> = ({
     controlsRef.current = controls;
 
     // 3-point warm/cool outdoor studio rig
-    const hemi = new THREE.HemisphereLight(0xcbe2ff, 0x3b352c, 0.72);
+    const hemi = new THREE.HemisphereLight(0xcbe2ff, 0x3b352c, 0.78);
     scene.add(hemi);
 
-    const sun = new THREE.DirectionalLight(0xfff1dc, 1.55);
+    const sun = new THREE.DirectionalLight(0xfff1dc, 1.45);
     sun.position.set(-18, 24, 14);
     sun.castShadow = !isSoftwareGl;
     sun.shadow.mapSize.set(1024, 1024);
@@ -141,110 +257,13 @@ export const TerrainViewport3D: React.FC<TerrainViewport3DProps> = ({
     scene.add(grid);
 
     const terrainGroup = new THREE.Group();
-    const globeGroup = new THREE.Group();
-    globeGroup.visible = false;
+    const vectorGroup = new THREE.Group();
+    terrainGroup.add(vectorGroup);
     scene.add(terrainGroup);
-    scene.add(globeGroup);
     terrainGroupRef.current = terrainGroup;
-    globeGroupRef.current = globeGroup;
+    vectorGroupRef.current = vectorGroup;
 
-    // Build orbital 3D Earth Globe (composite multi-part: core sphere + graticule wireframe + atmosphere rim + Buchanan County beacon)
-    const globeRadius = 6.2;
-    const globeGeo = new THREE.SphereGeometry(globeRadius, 48, 32);
-    const globeTexCanvas = document.createElement('canvas');
-    globeTexCanvas.width = 512;
-    globeTexCanvas.height = 256;
-    const gctx = globeTexCanvas.getContext('2d')!;
-    const grad = gctx.createLinearGradient(0, 0, 0, 256);
-    grad.addColorStop(0, '#dbeafe');
-    grad.addColorStop(0.14, '#1e3a5f');
-    grad.addColorStop(0.5, '#0f2942');
-    grad.addColorStop(0.86, '#1e3a5f');
-    grad.addColorStop(1, '#e2e8f0');
-    gctx.fillStyle = grad;
-    gctx.fillRect(0, 0, 512, 256);
-    // Procedural continents & Appalachian relief bands
-    gctx.fillStyle = '#365947';
-    const blobs = [
-      [125, 78, 56, 36], // North America
-      [162, 165, 28, 42], // South America
-      [272, 74, 42, 26], // Europe
-      [285, 138, 36, 44], // Africa
-      [365, 82, 68, 38], // Asia
-      [416, 178, 28, 20], // Australia
-    ];
-    blobs.forEach(([x, y, rx, ry]) => {
-      gctx.beginPath();
-      gctx.ellipse(x, y, rx, ry, 0.2, 0, Math.PI * 2);
-      gctx.fill();
-    });
-    // Lat/lon graticule on texture
-    gctx.strokeStyle = 'rgba(148, 163, 184, 0.25)';
-    gctx.lineWidth = 1;
-    for (let x = 0; x <= 512; x += 32) {
-      gctx.beginPath();
-      gctx.moveTo(x, 0);
-      gctx.lineTo(x, 256);
-      gctx.stroke();
-    }
-    for (let y = 0; y <= 256; y += 32) {
-      gctx.beginPath();
-      gctx.moveTo(0, y);
-      gctx.lineTo(512, y);
-      gctx.stroke();
-    }
-    const globeTex = new THREE.CanvasTexture(globeTexCanvas);
-    globeTex.colorSpace = THREE.SRGBColorSpace;
-    globeTex.anisotropy = renderer.capabilities.getMaxAnisotropy();
-
-    const globeMesh = new THREE.Mesh(
-      globeGeo,
-      new THREE.MeshStandardMaterial({
-        map: globeTex,
-        roughness: 0.65,
-        metalness: 0.08,
-      })
-    );
-    globeGroup.add(globeMesh);
-
-    const atmoMesh = new THREE.Mesh(
-      new THREE.SphereGeometry(globeRadius * 1.035, 36, 24),
-      new THREE.MeshBasicMaterial({
-        color: 0x38bdf8,
-        transparent: true,
-        opacity: 0.12,
-        depthWrite: false,
-      })
-    );
-    globeGroup.add(atmoMesh);
-
-    // Buchanan County, VA pin on 3D Globe (37.28°N, -82.10°W)
-    const latRad = (37.278 * Math.PI) / 180;
-    const lonRad = (-82.102 * Math.PI) / 180;
-    const phi = Math.PI / 2 - latRad;
-    const theta = lonRad + Math.PI;
-    const bx = -globeRadius * Math.sin(phi) * Math.cos(theta);
-    const by = globeRadius * Math.cos(phi);
-    const bz = globeRadius * Math.sin(phi) * Math.sin(theta);
-
-    const pinGroup = new THREE.Group();
-    const pinStem = new THREE.Mesh(
-      new THREE.CylinderGeometry(0.06, 0.02, 0.8, 12),
-      new THREE.MeshStandardMaterial({ color: 0xf59e0b, roughness: 0.3, metalness: 0.6 })
-    );
-    pinStem.position.y = 0.4;
-    const pinHead = new THREE.Mesh(
-      new THREE.SphereGeometry(0.18, 16, 16),
-      new THREE.MeshStandardMaterial({ color: 0x10b981, roughness: 0.2, metalness: 0.25 })
-    );
-    pinHead.position.y = 0.85;
-    pinGroup.add(pinStem, pinHead);
-    pinGroup.position.set(bx, by, bz);
-    pinGroup.lookAt(bx * 2, by * 2, bz * 2);
-    pinGroup.rotateX(Math.PI / 2);
-    globeGroup.add(pinGroup);
-
-    // On-demand render scheduler (strictly following Three.js skill for software WebGL safety)
+    // On-demand render scheduler (software WebGL safe)
     let frameId = 0;
     let renderBusy = false;
     let renderDirty = false;
@@ -339,8 +358,11 @@ export const TerrainViewport3D: React.FC<TerrainViewport3DProps> = ({
       clearTimeout(frameId);
       ro.disconnect();
       controls.dispose();
+      terrainTexRef.current?.dispose();
+      terrainTexRef.current = null;
       renderer.domElement.removeEventListener('webglcontextlost', onContextLost);
       renderer.dispose();
+      rendererRef.current = null;
     };
   }, []);
 
@@ -354,28 +376,9 @@ export const TerrainViewport3D: React.FC<TerrainViewport3DProps> = ({
     requestRenderRef.current();
   }, [isDarkTheme]);
 
-  // Toggle Terrain Block vs Orbital Globe mode
-  useEffect(() => {
-    if (!terrainGroupRef.current || !globeGroupRef.current) return;
-    terrainGroupRef.current.visible = mode3D === 'terrain';
-    globeGroupRef.current.visible = mode3D === 'globe';
-    if (mode3D === 'globe') {
-      flyGoalRef.current = {
-        pos: _targetPos.set(-10, 8, 12).clone(),
-        look: _targetLook.set(0, 0, 0).clone(),
-      };
-    } else {
-      flyGoalRef.current = {
-        pos: _targetPos.set(16, 13.5, 19).clone(),
-        look: _targetLook.set(0, 1.4, 0).clone(),
-      };
-    }
-    requestRenderRef.current();
-  }, [mode3D]);
-
   // Fly to bookmark smoothly
   useEffect(() => {
-    if (!activeBookmark || mode3D !== 'terrain') return;
+    if (!activeBookmark) return;
     const rad = (activeBookmark.heading3D * Math.PI) / 180;
     const dist = 19;
     const height = 10 + (activeBookmark.pitch3D / 90) * 10;
@@ -384,94 +387,214 @@ export const TerrainViewport3D: React.FC<TerrainViewport3DProps> = ({
       look: new THREE.Vector3(0, 1.6, 0),
     };
     requestRenderRef.current();
-  }, [activeBookmark, mode3D]);
+  }, [activeBookmark]);
 
-  // Rebuild 3D Terrain Mesh + Draped Vector Overlays + Line of Sight Ray
+  // Fetch live USGS 3DEP 1m/bare-earth DEM grid whenever viewport extent or DEM resolution changes
+  useEffect(() => {
+    const spanDeg = Math.max(0.004, Math.min(45, 0.08 * Math.pow(2, 13.4 - zoom)));
+    const latHalf = spanDeg * 0.5;
+    const cosLat = Math.max(0.15, Math.cos((center[1] * Math.PI) / 180));
+    const lonHalf = latHalf / cosLat;
+    const bbox: BBox = {
+      minLon: Math.max(-179.9, center[0] - lonHalf),
+      maxLon: Math.min(179.9, center[0] + lonHalf),
+      minLat: Math.max(-84.5, center[1] - latHalf),
+      maxLat: Math.min(84.5, center[1] + latHalf),
+    };
+
+    const tier = DEM_RES_TIERS[Math.max(0, Math.min(DEM_RES_TIERS.length - 1, demResTier))];
+    const midLat = (bbox.minLat + bbox.maxLat) / 2;
+    const widthM = Math.max(64, (bbox.maxLon - bbox.minLon) * 111320 * Math.cos((midLat * Math.PI) / 180));
+    const heightM = Math.max(64, (bbox.maxLat - bbox.minLat) * 110975);
+    // Avoid oversampling beyond native 1m USGS 3DEP pixels when zoomed into very small sites
+    const cols = Math.max(48, Math.min(tier.size, Math.ceil(widthM)));
+    const rows = Math.max(48, Math.min(tier.size, Math.ceil(heightM)));
+
+    const controller = new AbortController();
+    setDemLoading(true);
+    const timer = window.setTimeout(() => {
+      sampleElevationGrid(bbox, cols, rows, !offlineMode, controller.signal, tier.interp)
+        .then((grid) => {
+          if (!controller.signal.aborted) {
+            setDemGrid(grid);
+            setDemLoading(false);
+          }
+        })
+        .catch(() => {
+          if (!controller.signal.aborted) setDemLoading(false);
+        });
+    }, 200);
+
+    return () => {
+      window.clearTimeout(timer);
+      controller.abort();
+    };
+  }, [center[0], center[1], zoom, offlineMode, demResTier]);
+
+  const demBBoxKey = demGrid
+    ? `${demGrid.bbox.minLon.toFixed(6)},${demGrid.bbox.minLat.toFixed(6)},${demGrid.bbox.maxLon.toFixed(6)},${demGrid.bbox.maxLat.toFixed(6)}`
+    : '';
+  const isLocalRasterOverlay = useMemo(
+    () => layers.some((l) => l.id === effectiveOverlay && l.kind === 'raster'),
+    [layers, effectiveOverlay]
+  );
+
+  // Composite selected raster / Google Imagery overlay texture onto 3D Terrain
+  useEffect(() => {
+    if (!demGrid) return;
+    if (effectiveOverlay === 'dem-shader') {
+      setOverlayState(null);
+      setOverlayLabel('3DEP Elevation Shader');
+      setOverlayLoading(false);
+      return;
+    }
+
+    const targetBBoxKey = demBBoxKey;
+    const controller = new AbortController();
+    setOverlayLoading(true);
+
+    renderTerrainOverlayCanvas(demGrid, effectiveOverlay, layers, offlineMode, controller.signal)
+      .then((res) => {
+        if (controller.signal.aborted) return;
+        if (res) {
+          setOverlayState({ canvas: res.canvas, bboxKey: targetBBoxKey, label: res.label });
+          setOverlayLabel(res.label);
+        } else {
+          setOverlayState(null);
+          setOverlayLabel(offlineMode ? 'Offline DEM Shader' : '3DEP Elevation Shader');
+        }
+        setOverlayLoading(false);
+      })
+      .catch(() => {
+        if (!controller.signal.aborted) {
+          setOverlayState(null);
+          setOverlayLoading(false);
+        }
+      });
+
+    return () => controller.abort();
+  }, [demBBoxKey, isLocalRasterOverlay ? demGrid : null, effectiveOverlay, layers, offlineMode]);
+
+  const matchedOverlayCanvas =
+    overlayState && overlayState.bboxKey === demBBoxKey ? overlayState.canvas : null;
+
+  // Rebuild 3D Terrain Mesh + Draped/Elevated Vector Overlays + Line of Sight Ray
   useEffect(() => {
     const group = terrainGroupRef.current;
-    if (!group) return;
+    const renderer = rendererRef.current;
+    if (!group || !demGrid) return;
 
-    // Dispose prior geometries/materials cleanly
+    // Dispose prior terrain mesh/plinth/vector children cleanly
     while (group.children.length > 0) {
       const child = group.children[0];
       group.remove(child);
-      child.traverse((obj) => {
-        if ((obj as THREE.Mesh).geometry) (obj as THREE.Mesh).geometry.dispose();
-        const mat = (obj as THREE.Mesh).material;
-        if (Array.isArray(mat)) mat.forEach((m) => m.dispose());
-        else if (mat) mat.dispose();
-      });
+      disposeObject3D(child);
     }
 
-    const spanDeg = Math.max(0.012, 0.08 * Math.pow(2, 13.4 - zoom));
-    const minLon = center[0] - spanDeg * 0.65;
-    const maxLon = center[0] + spanDeg * 0.65;
-    const minLat = center[1] - spanDeg * 0.5;
-    const maxLat = center[1] + spanDeg * 0.5;
+    // Dispose prior terrain texture
+    if (terrainTexRef.current) {
+      terrainTexRef.current.dispose();
+      terrainTexRef.current = null;
+    }
 
+    const { bbox, cols, rows, minM, maxM } = demGrid;
+    const { minLon, maxLon, minLat, maxLat } = bbox;
+
+    const midLat = (minLat + maxLat) / 2;
+    const widthM = Math.max(100, (maxLon - minLon) * 111320 * Math.cos((midLat * Math.PI) / 180));
+    const heightM = Math.max(100, (maxLat - minLat) * 110975);
+    const maxSpanM = Math.max(widthM, heightM);
     const worldSize = 22;
-    const segs = 76;
-    const geo = new THREE.PlaneGeometry(worldSize, worldSize, segs, segs);
+    const worldW = worldSize * (widthM / maxSpanM);
+    const worldH = worldSize * (heightM / maxSpanM);
+
+    const segsX = cols - 1;
+    const segsZ = rows - 1;
+    const geo = new THREE.PlaneGeometry(worldW, worldH, segsX, segsZ);
     geo.rotateX(-Math.PI / 2);
 
     const pos = geo.attributes.position;
-    const colors = new Float32Array(pos.count * 3);
-    const elevScale = 0.011 * verticalExaggeration;
-    const baseElevM = 285;
+    const reliefM = Math.max(10, maxM - minM);
+    const trueMetricScale = worldW / widthM;
+    const elevScale =
+      Math.min(5.2 / reliefM, Math.max(trueMetricScale, 0.55 / Math.max(120, reliefM))) *
+      verticalExaggeration;
+    const baseElevM = minM;
 
-    const lonLatToWorld = (lon: number, lat: number, yOffset = 0): THREE.Vector3 => {
-      const tx = (lon - minLon) / (maxLon - minLon);
-      const tz = 1 - (lat - minLat) / (maxLat - minLat);
-      const wx = (tx - 0.5) * worldSize;
-      const wz = (tz - 0.5) * worldSize;
-      const elev = sampleSyntheticElevationM(lon, lat);
-      const wy = Math.max(0.05, (elev - baseElevM) * elevScale) + yOffset;
-      return new THREE.Vector3(wx, wy, wz);
-    };
+    const useTextureOverlay = Boolean(matchedOverlayCanvas);
 
-    const tmpColor = new THREE.Color();
-
-    for (let i = 0; i < pos.count; i++) {
-      const wx = pos.getX(i);
-      const wz = pos.getZ(i);
-      const tx = wx / worldSize + 0.5;
-      const tz = wz / worldSize + 0.5;
-      const lon = minLon + tx * (maxLon - minLon);
-      const lat = maxLat - tz * (maxLat - minLat);
-      const d = computeTerrainDerivatives(lon, lat, 315, 44, 1.6);
-      const wy = Math.max(0.05, (d.elevationM - baseElevM) * elevScale);
-      pos.setY(i, wy);
-
-      if (shaderMode === 'slope') {
-        const s = Math.min(1, d.slopeDeg / 38);
-        tmpColor.setHSL(0.36 * (1 - s), 0.72, 0.44);
-      } else if (shaderMode === 'aspect') {
-        tmpColor.setHSL(d.aspectDeg / 360, 0.58, 0.48);
-      } else if (shaderMode === 'hillshade') {
-        const g = 0.25 + (d.hillshade / 255) * 0.65;
-        tmpColor.setRGB(g * 0.94, g * 0.97, g);
-      } else {
-        // Hypsometric Appalachian relief tint
-        const t = Math.max(0, Math.min(1, (d.elevationM - 300) / 440));
-        if (t < 0.35) tmpColor.setRGB(0.22 + t * 0.5, 0.46 + t * 0.35, 0.3 + t * 0.1);
-        else if (t < 0.7) tmpColor.setRGB(0.45 + (t - 0.35) * 0.6, 0.56 - (t - 0.35) * 0.18, 0.34);
-        else tmpColor.setRGB(0.68 + (t - 0.7) * 0.5, 0.58 + (t - 0.7) * 0.55, 0.48 + (t - 0.7) * 0.65);
+    if (useTextureOverlay) {
+      // Fast direct raw elevation displacement for crisp unsmoothed high-res (up to 512x512) meshes
+      const vals = demGrid.values;
+      for (let i = 0; i < pos.count; i++) {
+        pos.setY(i, Math.max(0.05, (vals[i] - baseElevM) * elevScale));
       }
+    } else {
+      const colors = new Float32Array(pos.count * 3);
+      const tmpColor = new THREE.Color();
 
-      colors[i * 3] = tmpColor.r;
-      colors[i * 3 + 1] = tmpColor.g;
-      colors[i * 3 + 2] = tmpColor.b;
+      for (let r = 0; r < rows; r++) {
+        for (let c = 0; c < cols; c++) {
+          const i = r * cols + c;
+          const d = computeGridDerivatives(demGrid, c, r, 315, 44, 1.5);
+          const wy = Math.max(0.05, (d.elevationM - baseElevM) * elevScale);
+          pos.setY(i, wy);
+
+          if (shaderMode === 'slope') {
+            const s = Math.min(1, d.slopeDeg / 38);
+            tmpColor.setHSL(0.36 * (1 - s), 0.72, 0.44);
+          } else if (shaderMode === 'aspect') {
+            tmpColor.setHSL(d.aspectDeg / 360, 0.58, 0.48);
+          } else if (shaderMode === 'hillshade') {
+            const g = 0.25 + (d.hillshade / 255) * 0.65;
+            tmpColor.setRGB(g * 0.94, g * 0.97, g);
+          } else {
+            const t = Math.max(0, Math.min(1, (d.elevationM - minM) / reliefM));
+            if (t < 0.35) tmpColor.setRGB(0.22 + t * 0.5, 0.46 + t * 0.35, 0.3 + t * 0.1);
+            else if (t < 0.7)
+              tmpColor.setRGB(0.45 + (t - 0.35) * 0.6, 0.56 - (t - 0.35) * 0.18, 0.34);
+            else
+              tmpColor.setRGB(
+                0.68 + (t - 0.7) * 0.5,
+                0.58 + (t - 0.7) * 0.55,
+                0.48 + (t - 0.7) * 0.65
+              );
+          }
+          colors[i * 3] = tmpColor.r;
+          colors[i * 3 + 1] = tmpColor.g;
+          colors[i * 3 + 2] = tmpColor.b;
+        }
+      }
+      geo.setAttribute('color', new THREE.BufferAttribute(colors, 3));
     }
-
-    geo.setAttribute('color', new THREE.BufferAttribute(colors, 3));
     geo.computeVertexNormals();
 
-    const terrainMat = new THREE.MeshStandardMaterial({
-      vertexColors: true,
-      roughness: 0.86,
-      metalness: 0.04,
-      flatShading: false,
-    });
+    let terrainMat: THREE.MeshStandardMaterial;
+    if (useTextureOverlay && matchedOverlayCanvas) {
+      const tex = new THREE.CanvasTexture(matchedOverlayCanvas);
+      tex.colorSpace = THREE.SRGBColorSpace;
+      tex.wrapS = THREE.ClampToEdgeWrapping;
+      tex.wrapT = THREE.ClampToEdgeWrapping;
+      tex.anisotropy = renderer ? renderer.capabilities.getMaxAnisotropy() : 4;
+      tex.needsUpdate = true;
+      terrainTexRef.current = tex;
+
+      terrainMat = new THREE.MeshStandardMaterial({
+        map: tex,
+        color: 0xffffff,
+        roughness: 0.9,
+        metalness: 0.02,
+        flatShading: false,
+      });
+    } else {
+      terrainMat = new THREE.MeshStandardMaterial({
+        vertexColors: true,
+        roughness: 0.86,
+        metalness: 0.04,
+        flatShading: false,
+      });
+    }
+
     const terrainMesh = new THREE.Mesh(geo, terrainMat);
     terrainMesh.receiveShadow = !isSoftwareGl;
     terrainMesh.castShadow = !isSoftwareGl;
@@ -483,81 +606,289 @@ export const TerrainViewport3D: React.FC<TerrainViewport3DProps> = ({
       roughness: 0.92,
       metalness: 0.05,
     });
-    const basePlinth = new THREE.Mesh(new THREE.BoxGeometry(worldSize, 0.4, worldSize), skirtMat);
+    const basePlinth = new THREE.Mesh(new THREE.BoxGeometry(worldW, 0.4, worldH), skirtMat);
     basePlinth.position.y = -0.22;
     group.add(basePlinth);
 
-    // Drape visible vector layers onto the 3D terrain surface
-    for (const layer of layers) {
-      if (!layer.visible || layer.kind !== 'vector' || !layer.features) continue;
-      const baseColor = new THREE.Color(layer.symbology?.strokeColor ?? '#10b981');
+    const lonSpan = Math.max(1e-9, maxLon - minLon);
+    const latSpan = Math.max(1e-9, maxLat - minLat);
+    const cellLon = lonSpan / Math.max(1, cols - 1);
+    const cellLat = latSpan / Math.max(1, rows - 1);
 
-      for (const f of layer.features) {
-        if (f.geometry.type === 'LineString') {
-          const pts = (f.geometry.coordinates as LonLat[]).map(([lon, lat]) =>
-            lonLatToWorld(lon, lat, 0.09)
-          );
-          if (pts.length >= 2) {
-            const lineGeo = new THREE.BufferGeometry().setFromPoints(pts);
-            const lineMat = new THREE.LineBasicMaterial({ color: baseColor });
-            group.add(new THREE.Line(lineGeo, lineMat));
+    const elevMToWorldY = (elevM: number, yOffset = 0): number =>
+      Math.max(0.05, (elevM - baseElevM) * elevScale) + yOffset;
+
+    const lonLatToWorld = (
+      lon: number,
+      lat: number,
+      overrideElevM: number | null = null,
+      yOffset = 0
+    ): THREE.Vector3 => {
+      const cLon = Math.max(minLon, Math.min(maxLon, lon));
+      const cLat = Math.max(minLat, Math.min(maxLat, lat));
+      const tx = (cLon - minLon) / lonSpan;
+      const tz = 1 - (cLat - minLat) / latSpan;
+      const wx = (tx - 0.5) * worldW;
+      const wz = (tz - 0.5) * worldH;
+      const elev = overrideElevM !== null ? overrideElevM : sampleGridElevationM(demGrid, cLon, cLat);
+      return new THREE.Vector3(wx, elevMToWorldY(elev, yOffset), wz);
+    };
+
+    const inExpandedBBox = (lon: number, lat: number): boolean =>
+      lon >= minLon - lonSpan * 0.25 &&
+      lon <= maxLon + lonSpan * 0.25 &&
+      lat >= minLat - latSpan * 0.25 &&
+      lat <= maxLat + latSpan * 0.25;
+
+    const coordsOverlapBBox = (coords: LonLat[]): boolean => {
+      let cMinLon = Infinity;
+      let cMaxLon = -Infinity;
+      let cMinLat = Infinity;
+      let cMaxLat = -Infinity;
+      for (const pt of coords) {
+        if (pt[0] < cMinLon) cMinLon = pt[0];
+        if (pt[0] > cMaxLon) cMaxLon = pt[0];
+        if (pt[1] < cMinLat) cMinLat = pt[1];
+        if (pt[1] > cMaxLat) cMaxLat = pt[1];
+      }
+      return !(cMaxLon < minLon || cMinLon > maxLon || cMaxLat < minLat || cMinLat > maxLat);
+    };
+
+    // Densify draped polylines along the DEM grid so lines hug ridges & valleys cleanly
+    const build3DPolylinePoints = (
+      coords: LonLat[],
+      mode: VectorElevationMode,
+      feature: NonNullable<GISLayer['features']>[number],
+      yOffset: number
+    ): THREE.Vector3[] => {
+      const out: THREE.Vector3[] = [];
+      for (let idx = 0; idx < coords.length; idx++) {
+        const curr = coords[idx];
+        const next = coords[idx + 1];
+
+        const zCurr = mode === 'elevation' ? extractFeatureElevationM(feature, curr) : null;
+        if (inExpandedBBox(curr[0], curr[1])) {
+          out.push(lonLatToWorld(curr[0], curr[1], zCurr, yOffset));
+        }
+
+        if (next && mode === 'drape' && (inExpandedBBox(curr[0], curr[1]) || inExpandedBBox(next[0], next[1]))) {
+          const stepsLon = Math.abs(next[0] - curr[0]) / Math.max(1e-6, cellLon * 1.4);
+          const stepsLat = Math.abs(next[1] - curr[1]) / Math.max(1e-6, cellLat * 1.4);
+          const subSteps = Math.min(20, Math.floor(Math.max(stepsLon, stepsLat)));
+          for (let s = 1; s < subSteps; s++) {
+            const t = s / subSteps;
+            const iLon = curr[0] + (next[0] - curr[0]) * t;
+            const iLat = curr[1] + (next[1] - curr[1]) * t;
+            if (inExpandedBBox(iLon, iLat)) {
+              out.push(lonLatToWorld(iLon, iLat, null, yOffset));
+            }
           }
-        } else if (f.geometry.type === 'Polygon') {
-          const ring = (f.geometry.coordinates as LonLat[][])[0] ?? [];
-          const pts = ring.map(([lon, lat]) => lonLatToWorld(lon, lat, 0.11));
-          if (pts.length >= 3) {
-            const lineGeo = new THREE.BufferGeometry().setFromPoints(pts);
-            const lineMat = new THREE.LineBasicMaterial({ color: baseColor });
-            group.add(new THREE.Line(lineGeo, lineMat));
-          }
-        } else if (f.geometry.type === 'Point') {
-          const [lon, lat] = f.geometry.coordinates as LonLat;
-          if (lon >= minLon && lon <= maxLon && lat >= minLat && lat <= maxLat) {
-            const p = lonLatToWorld(lon, lat, 0);
-            // Composite 3-part survey monument beacon (base disk + mast + prism head)
+        }
+      }
+      return out;
+    };
+
+    // Render visible vector layers (either Draped onto Terrain or at Layer Elevation)
+    const vecGroup = new THREE.Group();
+    vectorGroupRef.current = vecGroup;
+
+    if (showVectors3D) {
+      for (const layer of vectorLayers) {
+        if (!isVectorVisibleIn3D(layer) || !layer.features || layer.features.length === 0) continue;
+        const elevMode = getVectorMode(layer.id);
+
+        for (const f of layer.features) {
+          const strokeHex = resolveFeatureStrokeColor(layer, f);
+          const strokeColor = new THREE.Color(strokeHex);
+
+          if (f.geometry.type === 'LineString') {
+            const coords = f.geometry.coordinates as LonLat[];
+            if (!coordsOverlapBBox(coords)) continue;
+            const pts = build3DPolylinePoints(coords, elevMode, f, elevMode === 'drape' ? 0.08 : 0.03);
+            if (pts.length >= 2) {
+              const lineGeo = new THREE.BufferGeometry().setFromPoints(pts);
+              const lineMat = new THREE.LineBasicMaterial({
+                color: strokeColor,
+                transparent: layer.opacity < 0.99,
+                opacity: layer.opacity,
+              });
+              vecGroup.add(new THREE.Line(lineGeo, lineMat));
+            }
+          } else if (f.geometry.type === 'Polygon') {
+            const ring = (f.geometry.coordinates as LonLat[][])[0] ?? [];
+            if (ring.length < 3 || !coordsOverlapBBox(ring)) continue;
+            const pts = build3DPolylinePoints(ring, elevMode, f, elevMode === 'drape' ? 0.1 : 0.04);
+            if (pts.length >= 3) {
+              const lineGeo = new THREE.BufferGeometry().setFromPoints(pts);
+              const lineMat = new THREE.LineBasicMaterial({
+                color: strokeColor,
+                transparent: layer.opacity < 0.99,
+                opacity: layer.opacity,
+              });
+              vecGroup.add(new THREE.Line(lineGeo, lineMat));
+
+              // For elevated polygons, draw subtle drop-lines from vertices to terrain if hovering above ground
+              if (elevMode === 'elevation') {
+                const dropPts: THREE.Vector3[] = [];
+                const stride = Math.max(1, Math.floor(ring.length / 16));
+                for (let k = 0; k < ring.length; k += stride) {
+                  const pt = ring[k];
+                  if (pt[0] < minLon || pt[0] > maxLon || pt[1] < minLat || pt[1] > maxLat) continue;
+                  const zM = extractFeatureElevationM(f, pt);
+                  if (zM === null) continue;
+                  const topP = lonLatToWorld(pt[0], pt[1], zM, 0.04);
+                  const groundP = lonLatToWorld(pt[0], pt[1], null, 0.02);
+                  if (Math.abs(topP.y - groundP.y) > 0.12) {
+                    dropPts.push(groundP, topP);
+                  }
+                }
+                if (dropPts.length >= 2) {
+                  const dropGeo = new THREE.BufferGeometry().setFromPoints(dropPts);
+                  const dropMat = new THREE.LineBasicMaterial({
+                    color: strokeColor,
+                    transparent: true,
+                    opacity: 0.4,
+                  });
+                  vecGroup.add(new THREE.LineSegments(dropGeo, dropMat));
+                }
+              }
+            }
+          } else if (f.geometry.type === 'Point') {
+            const coord = f.geometry.coordinates as LonLat;
+            const [lon, lat] = coord;
+            if (lon < minLon || lon > maxLon || lat < minLat || lat > maxLat) continue;
+            const zM = elevMode === 'elevation' ? extractFeatureElevationM(f, coord) : null;
+            const p = lonLatToWorld(lon, lat, zM, 0);
+            const groundP = lonLatToWorld(lon, lat, null, 0);
+
             const beacon = new THREE.Group();
             const base = new THREE.Mesh(
-              new THREE.CylinderGeometry(0.18, 0.22, 0.08, 12),
+              new THREE.CylinderGeometry(0.16, 0.2, 0.07, 12),
               new THREE.MeshStandardMaterial({ color: 0x334155, roughness: 0.7, metalness: 0.3 })
             );
             const mast = new THREE.Mesh(
-              new THREE.CylinderGeometry(0.04, 0.04, 0.55, 10),
+              new THREE.CylinderGeometry(0.035, 0.035, 0.5, 10),
               new THREE.MeshStandardMaterial({ color: 0xe2e8f0, roughness: 0.35, metalness: 0.65 })
             );
-            mast.position.y = 0.28;
+            mast.position.y = 0.26;
             const head = new THREE.Mesh(
               new THREE.OctahedronGeometry(0.15, 0),
-              new THREE.MeshStandardMaterial({ color: 0xf59e0b, roughness: 0.25, metalness: 0.5 })
+              new THREE.MeshStandardMaterial({ color: strokeColor, roughness: 0.25, metalness: 0.45 })
             );
-            head.position.y = 0.62;
+            head.position.y = 0.58;
             beacon.add(base, mast, head);
             beacon.position.copy(p);
-            group.add(beacon);
+            vecGroup.add(beacon);
+
+            // Plumb drop-line down to terrain surface when point sits above ground at its own elevation
+            if (elevMode === 'elevation' && Math.abs(p.y - groundP.y) > 0.12) {
+              const stemGeo = new THREE.BufferGeometry().setFromPoints([groundP, p]);
+              const stemMat = new THREE.LineBasicMaterial({
+                color: strokeColor,
+                transparent: true,
+                opacity: 0.65,
+              });
+              vecGroup.add(new THREE.Line(stemGeo, stemMat));
+            }
           }
         }
       }
     }
+    group.add(vecGroup);
 
-    // Draw Line-of-Sight ray if an elevation profile line is active
+    // Draw Line-of-Sight ray, placed profile points, and live hover beacon if active
     if (profileLine) {
-      const p0 = lonLatToWorld(profileLine[0][0], profileLine[0][1], 0.25);
-      const p1 = lonLatToWorld(profileLine[1][0], profileLine[1][1], 0.25);
+      const p0 = lonLatToWorld(profileLine[0][0], profileLine[0][1], null, 0.25);
+      const p1 = lonLatToWorld(profileLine[1][0], profileLine[1][1], null, 0.25);
       const losGeo = new THREE.BufferGeometry().setFromPoints([p0, p1]);
       const losMat = new THREE.LineBasicMaterial({ color: 0xf97316 });
       group.add(new THREE.Line(losGeo, losMat));
+
+      for (const pt of profilePoints) {
+        if (!inExpandedBBox(pt.lon, pt.lat)) continue;
+        const wp = lonLatToWorld(pt.lon, pt.lat, null, 0.08);
+        const pin = new THREE.Group();
+        const mast = new THREE.Mesh(
+          new THREE.CylinderGeometry(0.03, 0.03, 0.7, 6),
+          new THREE.MeshStandardMaterial({ color: 0x0ea5e9, roughness: 0.35 })
+        );
+        mast.position.y = 0.35;
+        const orb = new THREE.Mesh(
+          new THREE.SphereGeometry(0.14, 12, 12),
+          new THREE.MeshStandardMaterial({ color: 0x38bdf8, roughness: 0.2, metalness: 0.25 })
+        );
+        orb.position.y = 0.75;
+        pin.add(mast, orb);
+        pin.position.copy(wp);
+        group.add(pin);
+      }
+
+      if (hoveredProfilePoint && inExpandedBBox(hoveredProfilePoint.lon, hoveredProfilePoint.lat)) {
+        const hp = lonLatToWorld(hoveredProfilePoint.lon, hoveredProfilePoint.lat, null, 0.08);
+        const hoverPin = new THREE.Group();
+        const stem = new THREE.Mesh(
+          new THREE.CylinderGeometry(0.035, 0.035, 1.05, 8),
+          new THREE.MeshStandardMaterial({ color: 0xfacc15, roughness: 0.25 })
+        );
+        stem.position.y = 0.525;
+        const head = new THREE.Mesh(
+          new THREE.SphereGeometry(0.18, 14, 14),
+          new THREE.MeshStandardMaterial({
+            color: 0x38bdf8,
+            emissive: 0x0284c7,
+            emissiveIntensity: 0.5,
+            roughness: 0.2,
+          })
+        );
+        head.position.y = 1.1;
+        hoverPin.add(stem, head);
+        hoverPin.position.copy(hp);
+        group.add(hoverPin);
+      }
     }
 
     requestRenderRef.current();
-  }, [layers, center[0], center[1], zoom, verticalExaggeration, shaderMode, isDarkTheme, profileLine]);
+  }, [
+    demGrid,
+    matchedOverlayCanvas,
+    layers,
+    vectorLayers,
+    showVectors3D,
+    vectorVisOverride,
+    vectorElevModes,
+    verticalExaggeration,
+    shaderMode,
+    isDarkTheme,
+    profileLine,
+    profilePoints,
+    hoveredProfilePoint,
+  ]);
 
   if (webglError) {
     return (
       <div className="w-full h-full flex flex-col items-center justify-center bg-slate-900 text-slate-300 p-6 text-center">
         <p className="text-sm font-medium">{webglError}</p>
-        <p className="text-xs text-slate-400 mt-1">Switch to 2D Map mode in the toolbar to continue editing.</p>
+        <p className="text-xs text-slate-400 mt-1">
+          Switch to 2D Map mode in the toolbar to continue editing.
+        </p>
       </div>
     );
   }
+
+  const activeVectorCount = vectorLayers.filter((l) => isVectorVisibleIn3D(l)).length;
+  const activeResTier = DEM_RES_TIERS[Math.max(0, Math.min(DEM_RES_TIERS.length - 1, demResTier))];
+  const demGsdLabel = (() => {
+    if (!demGrid) return '';
+    const midLat = (demGrid.bbox.minLat + demGrid.bbox.maxLat) / 2;
+    const widthM =
+      (demGrid.bbox.maxLon - demGrid.bbox.minLon) * 111320 * Math.cos((midLat * Math.PI) / 180);
+    const gsdM = widthM / Math.max(1, demGrid.cols - 1);
+    return gsdM >= 100
+      ? `${(gsdM / 1000).toFixed(2)}km/px`
+      : gsdM >= 10
+        ? `${gsdM.toFixed(0)}m/px`
+        : `${gsdM.toFixed(1)}m/px`;
+  })();
 
   return (
     <div className="relative w-full h-full overflow-hidden select-none">
@@ -566,11 +897,132 @@ export const TerrainViewport3D: React.FC<TerrainViewport3DProps> = ({
 
       {/* Minimal top-left mode label (no backdrop-blur over WebGL) */}
       <div className="absolute top-3 left-3 z-10 px-2.5 py-1 rounded bg-slate-950/85 border border-slate-700 text-slate-100 text-xs font-mono tabular-nums">
-        {mode3D === 'terrain' ? `3D Terrain · ${verticalExaggeration.toFixed(1)}× Exaggeration` : '3D Orbital Globe · WGS84'}
+        {demLoading
+          ? `3D Terrain · Loading USGS 3DEP DEM (${activeResTier.label} ${activeResTier.size}×${activeResTier.size})...`
+          : demGrid
+            ? `3D Terrain · ${demGrid.source === 'USGS-3DEP-1m-Live' ? 'USGS 3DEP 1m DEM' : 'Offline Fallback'} (${demGrid.cols}×${demGrid.rows} · ${demGsdLabel}) · ${Math.round(demGrid.minM)}m–${Math.round(demGrid.maxM)}m · ${overlayLoading ? 'Loading Overlay...' : overlayLabel} · ${verticalExaggeration.toFixed(1)}×`
+            : `3D Terrain · ${verticalExaggeration.toFixed(1)}× Exaggeration`}
       </div>
 
       {/* Collapsible Unified Bottom Control Dock */}
-      <div className="absolute bottom-3 left-1/2 -translate-x-1/2 z-10 flex flex-col items-center max-w-[94%]">
+      <div className="absolute bottom-3 left-1/2 -translate-x-1/2 z-10 flex flex-col items-center max-w-[96%]">
+        {/* Expandable Vector Layers Elevation / Drape Drawer (attached directly above bottom dock) */}
+        {hudOpen && vectorDrawerOpen && (
+          <div className="mb-1.5 w-[min(560px,92vw)] max-h-56 overflow-y-auto rounded bg-slate-950/95 border border-slate-700 text-slate-100 text-xs shadow-2xl p-2.5 space-y-2">
+            <div className="flex items-center justify-between gap-2 pb-1.5 border-b border-slate-800">
+              <div className="flex items-center gap-2">
+                <label className="flex items-center gap-1.5 cursor-pointer font-semibold text-slate-200">
+                  <input
+                    type="checkbox"
+                    checked={showVectors3D}
+                    onChange={(e) => setShowVectors3D(e.target.checked)}
+                    className="accent-emerald-500"
+                  />
+                  <span>3D Vector Layers ({vectorLayers.length})</span>
+                </label>
+              </div>
+              <div className="flex items-center gap-1">
+                <button
+                  type="button"
+                  onClick={() => setAllVectorModes('drape')}
+                  className="px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 border border-slate-700 text-[10.5px] text-slate-200 whitespace-nowrap"
+                >
+                  Drape All
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setAllVectorModes('elevation')}
+                  className="px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 border border-slate-700 text-[10.5px] text-slate-200 whitespace-nowrap"
+                >
+                  Use Layer Elev All
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setVectorDrawerOpen(false)}
+                  className="px-1.5 py-0.5 rounded text-slate-400 hover:text-white text-[11px]"
+                  title="Close Vector Controls"
+                >
+                  ✕
+                </button>
+              </div>
+            </div>
+
+            {vectorLayers.length === 0 ? (
+              <div className="py-2 text-center text-[11px] text-slate-400">
+                No vector layers loaded. Import GeoJSON/KML/GPX, digitize features, or generate 3DEP Contours to display them in 3D.
+              </div>
+            ) : (
+              <div className="space-y-1">
+                {vectorLayers.map((layer) => {
+                  const visible3d = isVectorVisibleIn3D(layer);
+                  const elevMode = getVectorMode(layer.id);
+                  const hasZ = vectorElevationMeta[layer.id];
+                  const swatch = layer.symbology?.strokeColor ?? '#10b981';
+
+                  return (
+                    <div
+                      key={layer.id}
+                      className="flex items-center justify-between gap-2 px-2 py-1 rounded bg-slate-900/90 border border-slate-800"
+                    >
+                      <label className="flex items-center gap-2 min-w-0 cursor-pointer flex-1">
+                        <input
+                          type="checkbox"
+                          checked={visible3d}
+                          disabled={!showVectors3D}
+                          onChange={(e) =>
+                            setVectorVisOverride((prev) => ({
+                              ...prev,
+                              [layer.id]: e.target.checked,
+                            }))
+                          }
+                          className="accent-emerald-500 shrink-0"
+                        />
+                        <span
+                          className="w-2.5 h-2.5 rounded-sm shrink-0 border border-white/20"
+                          style={{ backgroundColor: swatch }}
+                        />
+                        <span className="truncate text-[11px] font-medium text-slate-100">
+                          {layer.name}
+                        </span>
+                        <span className="text-[10px] font-mono text-slate-400 shrink-0">
+                          ({layer.features?.length ?? 0})
+                        </span>
+                        {hasZ && (
+                          <span className="px-1 py-0.2 rounded bg-emerald-950 border border-emerald-700/60 text-emerald-300 text-[9.5px] font-mono shrink-0">
+                            Z-Elev
+                          </span>
+                        )}
+                      </label>
+
+                      <select
+                        value={elevMode}
+                        disabled={!visible3d}
+                        onChange={(e) =>
+                          setVectorElevModes((prev) => ({
+                            ...prev,
+                            [layer.id]: e.target.value as VectorElevationMode,
+                          }))
+                        }
+                        title={
+                          hasZ
+                            ? 'Choose whether to drape this vector layer over the USGS 3DEP terrain or place it at its own elevation'
+                            : 'No elevation attribute detected — Use Layer Elevation will fall back to terrain'
+                        }
+                        className="px-2 py-0.5 rounded bg-slate-950 border border-slate-700 text-[10.5px] text-slate-100 disabled:opacity-40 shrink-0"
+                      >
+                        <option value="drape">Drape on Terrain</option>
+                        <option value="elevation">
+                          {hasZ ? 'Use Layer Elevation' : 'Use Layer Elevation (auto-drape)'}
+                        </option>
+                      </select>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        )}
+
         <button
           type="button"
           onClick={() => setHudOpen((o) => !o)}
@@ -580,50 +1032,89 @@ export const TerrainViewport3D: React.FC<TerrainViewport3DProps> = ({
         </button>
 
         {hudOpen && (
-          <div className="flex flex-wrap items-center gap-3 px-3.5 py-2 rounded bg-slate-950/92 border border-slate-700 text-slate-100 text-xs shadow-lg">
-            {/* Terrain vs Globe switch */}
-            <div className="flex items-center bg-slate-900 border border-slate-700 rounded p-0.5">
-              <button
-                type="button"
-                onClick={() => setMode3D('terrain')}
-                className={`px-2 py-0.5 rounded text-[11px] font-medium whitespace-nowrap ${
-                  mode3D === 'terrain' ? 'bg-emerald-600 text-white' : 'text-slate-300 hover:text-white'
-                }`}
+          <div className="flex flex-wrap items-center justify-center gap-2.5 px-3 py-2 rounded bg-slate-950/92 border border-slate-700 text-slate-100 text-xs shadow-lg">
+            {/* Raster / Google Imagery Overlay Dropdown */}
+            <label className="flex items-center gap-1.5 whitespace-nowrap">
+              <span className="text-slate-400 text-[11px]">Overlay</span>
+              <select
+                value={effectiveOverlay}
+                onChange={(e) => setUserOverlayChoice(e.target.value)}
+                aria-label="3D Raster Overlay Layer"
+                className="max-w-[190px] px-2 py-0.5 rounded bg-slate-900 border border-slate-700 text-slate-100 text-[11px]"
               >
-                3D Terrain
-              </button>
-              <button
-                type="button"
-                onClick={() => setMode3D('globe')}
-                className={`px-2 py-0.5 rounded text-[11px] font-medium whitespace-nowrap ${
-                  mode3D === 'globe' ? 'bg-emerald-600 text-white' : 'text-slate-300 hover:text-white'
-                }`}
-              >
-                3D Globe
-              </button>
-            </div>
+                {overlayCapableLayers.length > 0 && (
+                  <optgroup label="Loaded Raster / Basemap Layers">
+                    {overlayCapableLayers.map((l) => (
+                      <option key={l.id} value={l.id}>
+                        {l.name}
+                      </option>
+                    ))}
+                  </optgroup>
+                )}
+                <optgroup label="Built-in 3D Overlays">
+                  <option value="google-imagery">Google Imagery (Satellite)</option>
+                  <option value="google-hybrid">Google Hybrid (Imagery + Labels)</option>
+                  <option value="dem-shader">3DEP Elevation Shader</option>
+                </optgroup>
+              </select>
+            </label>
+
+            {/* Vector Layers Overlay & Elevation/Drape Button */}
+            <button
+              type="button"
+              onClick={() => setVectorDrawerOpen((o) => !o)}
+              className={`px-2 py-0.5 rounded border text-[11px] font-medium whitespace-nowrap transition-colors ${
+                vectorDrawerOpen
+                  ? 'bg-emerald-600 text-white border-emerald-500'
+                  : 'bg-slate-900 hover:bg-slate-800 text-slate-200 border-slate-700'
+              }`}
+              title="Configure 3D Vector Layers (Drape on Terrain vs Use Layer Elevation)"
+            >
+              Vectors ({activeVectorCount}/{vectorLayers.length}) {vectorDrawerOpen ? '▾' : '▴'}
+            </button>
+
+            {/* DEM Resolution slider (Scaled Down -> Full Native 1m Detail) */}
+            <label
+              className="flex items-center gap-1.5 border-l border-slate-700 pl-2.5 whitespace-nowrap"
+              title={activeResTier.hint}
+            >
+              <span className="text-slate-400 text-[11px]">DEM Res</span>
+              <input
+                type="range"
+                min={0}
+                max={DEM_RES_TIERS.length - 1}
+                step={1}
+                value={demResTier}
+                onChange={(e) => setDemResTier(Number(e.target.value))}
+                aria-label="DEM Resolution"
+                className="w-20 accent-emerald-500"
+              />
+              <span className="font-mono tabular-nums text-[11px] min-w-[4.2rem]">
+                {activeResTier.label} {activeResTier.size}²
+              </span>
+            </label>
 
             {/* Vertical exaggeration slider */}
-            {mode3D === 'terrain' && (
-              <label className="flex items-center gap-2 whitespace-nowrap">
-                <span className="text-slate-400">Z-Scale</span>
-                <input
-                  type="range"
-                  min={0.5}
-                  max={4.5}
-                  step={0.1}
-                  value={verticalExaggeration}
-                  onChange={(e) => onVerticalExaggerationChange(Number(e.target.value))}
-                  className="w-24 accent-emerald-500"
-                />
-                <span className="font-mono tabular-nums w-8">{verticalExaggeration.toFixed(1)}×</span>
-              </label>
-            )}
+            <label className="flex items-center gap-1.5 border-l border-slate-700 pl-2.5 whitespace-nowrap">
+              <span className="text-slate-400 text-[11px]">Z-Scale</span>
+              <input
+                type="range"
+                min={0.5}
+                max={4.5}
+                step={0.1}
+                value={verticalExaggeration}
+                onChange={(e) => onVerticalExaggerationChange(Number(e.target.value))}
+                className="w-20 accent-emerald-500"
+              />
+              <span className="font-mono tabular-nums w-8 text-[11px]">
+                {verticalExaggeration.toFixed(1)}×
+              </span>
+            </label>
 
             {/* Fly-to Bookmarks */}
-            {mode3D === 'terrain' && (
-              <div className="flex items-center gap-1.5 border-l border-slate-700 pl-3">
-                <span className="text-slate-400 whitespace-nowrap">Fly-to:</span>
+            {bookmarks.length > 0 && (
+              <div className="flex items-center gap-1.5 border-l border-slate-700 pl-2.5">
+                <span className="text-slate-400 text-[11px] whitespace-nowrap">Fly-to:</span>
                 {bookmarks.slice(0, 3).map((bm) => (
                   <button
                     key={bm.id}

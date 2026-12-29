@@ -11,6 +11,9 @@ import type { BBox, GeoFeature, GISLayer, LonLat, RasterShaderConfig, SymbologyR
 import {
   formatGraticuleLabel,
   lonLatToTilePixel,
+  lonLatToUTM,
+  lonLatToVAStatePlane,
+  lonLatToWebMercator,
   metersPerPixel,
   tilePixelToLonLat,
 } from './crs';
@@ -33,6 +36,26 @@ export function lonLatToScreen(coord: LonLat, vp: MapViewportState): [number, nu
 export function screenToLonLat(sx: number, sy: number, vp: MapViewportState): LonLat {
   const cPx = lonLatToTilePixel(vp.center[0], vp.center[1], vp.zoom);
   return tilePixelToLonLat(cPx.x + (sx - vp.width / 2), cPx.y + (sy - vp.height / 2), vp.zoom);
+}
+
+/**
+ * Compute the new map center so that the geographic point currently under screen
+ * pixel (sx, sy) stays pinned at (sx, sy) after changing zoom to nextZoom.
+ */
+export function zoomViewportAroundScreenPoint(
+  sx: number,
+  sy: number,
+  nextZoom: number,
+  vp: MapViewportState
+): LonLat {
+  if (nextZoom === vp.zoom) return vp.center;
+  const anchor = screenToLonLat(sx, sy, vp);
+  const clampedAnchorLat = Math.max(-85.0511, Math.min(85.0511, anchor[1]));
+  const anchorPx = lonLatToTilePixel(anchor[0], clampedAnchorLat, nextZoom);
+  const nextCenterPxX = anchorPx.x - (sx - vp.width / 2);
+  const nextCenterPxY = anchorPx.y - (sy - vp.height / 2);
+  const [nextLon, nextLat] = tilePixelToLonLat(nextCenterPxX, nextCenterPxY, nextZoom);
+  return [nextLon, Math.max(-85.0511, Math.min(85.0511, nextLat))];
 }
 
 export function getViewportBBox(vp: MapViewportState): BBox {
@@ -287,11 +310,12 @@ export function renderMapScene(
 
     if (layer.kind === 'xyz' || layer.kind === 'wms' || layer.kind === 'wmts') {
       const fallbackStyle = layer.metadata?.fallbackStyle ?? 'topo';
-      // Always paint clean terrain fallback underneath so tiles load seamlessly & offline works
-      renderProceduralOfflineBasemap(ctx, vp, fallbackStyle, isDarkTheme);
+      if (offlineMode) {
+        renderProceduralOfflineBasemap(ctx, vp, fallbackStyle, isDarkTheme);
+      }
 
-      if (layer.kind === 'xyz' && layer.sourceUrl) {
-        const z = Math.max(2, Math.min(18, Math.round(vp.zoom)));
+      const renderTiledUrl = (urlTemplate: string, maxNativeZ: number, isOverlay = false) => {
+        const z = Math.max(0, Math.min(maxNativeZ, Math.round(vp.zoom)));
         const scaleDiff = Math.pow(2, vp.zoom - z);
         const tileSizeScreen = 256 * scaleDiff;
         const centerPxZ = lonLatToTilePixel(vp.center[0], vp.center[1], z);
@@ -304,12 +328,55 @@ export function renderMapScene(
         const minTy = Math.max(0, Math.floor((centerPxZ.y - halfH) / 256));
         const maxTy = Math.min(worldTiles - 1, Math.floor((centerPxZ.y + halfH) / 256));
 
+        ctx.imageSmoothingEnabled = true;
+        ctx.imageSmoothingQuality = 'high';
+
+        const drawBestAncestorTile = (
+          childZ: number,
+          childX: number,
+          childY: number,
+          dx: number,
+          dy: number,
+          dw: number,
+          dh: number,
+          requestMissingParent: boolean
+        ): boolean => {
+          let requestedParent = false;
+          for (let az = childZ - 1; az >= Math.max(0, childZ - 6); az--) {
+            const factor = Math.pow(2, childZ - az);
+            const ax = Math.floor(childX / factor);
+            const ay = Math.floor(childY / factor);
+            const anc = tileCache.getTile(urlTemplate, az, ax, ay);
+            if (anc?.status === 'loaded' && anc.img) {
+              const imgW = anc.img.naturalWidth || 256;
+              const imgH = anc.img.naturalHeight || 256;
+              const subX = ((childX % factor) / factor) * imgW;
+              const subY = ((childY % factor) / factor) * imgH;
+              const subW = imgW / factor;
+              const subH = imgH / factor;
+              try {
+                ctx.drawImage(anc.img, subX, subY, subW, subH, dx, dy, dw, dh);
+                return true;
+              } catch {
+                return false;
+              }
+            }
+            if (requestMissingParent && !requestedParent && (!anc || anc.status === 'loading')) {
+              if (!anc) {
+                tileCache.requestTile(urlTemplate, az, ax, ay, offlineMode, () => onTileLoaded?.());
+              }
+              requestedParent = true;
+            }
+          }
+          return false;
+        };
+
         for (let ty = minTy; ty <= maxTy; ty++) {
           for (let tx = minTx; tx <= maxTx; tx++) {
             const wrappedX = ((tx % worldTiles) + worldTiles) % worldTiles;
-            tilesAttempted++;
+            if (!isOverlay) tilesAttempted++;
             const entry = tileCache.requestTile(
-              layer.sourceUrl,
+              urlTemplate,
               z,
               wrappedX,
               ty,
@@ -318,14 +385,65 @@ export function renderMapScene(
             );
             const sx = (tx * 256 - centerPxZ.x) * scaleDiff + vp.width / 2;
             const sy = (ty * 256 - centerPxZ.y) * scaleDiff + vp.height / 2;
+            const drawSize = tileSizeScreen + 0.6;
             if (entry.status === 'loaded' && entry.img) {
               try {
-                ctx.drawImage(entry.img, sx, sy, tileSizeScreen + 0.6, tileSizeScreen + 0.6);
+                ctx.drawImage(entry.img, sx, sy, drawSize, drawSize);
               } catch {
+                if (!isOverlay) tilesFailed++;
+              }
+            } else if (entry.status === 'loading') {
+              drawBestAncestorTile(z, wrappedX, ty, sx, sy, drawSize, drawSize, false);
+            } else if (entry.status === 'error') {
+              const drewFallback = drawBestAncestorTile(
+                z,
+                wrappedX,
+                ty,
+                sx,
+                sy,
+                drawSize,
+                drawSize,
+                !offlineMode
+              );
+              if (!drewFallback && !isOverlay) {
                 tilesFailed++;
               }
-            } else if (entry.status === 'error') {
-              tilesFailed++;
+            }
+          }
+        }
+      };
+
+      if (layer.sourceUrl) {
+        const parsedMaxZ = Number(layer.metadata?.maxNativeZoom);
+        const layerMaxNativeZoom =
+          Number.isFinite(parsedMaxZ) && parsedMaxZ > 0
+            ? parsedMaxZ
+            : /basemap\.nationalmap\.gov/i.test(layer.sourceUrl)
+              ? 16
+              : 19;
+
+        if (layer.kind === 'wms') {
+          const wmsLayers = layer.wmsLayers?.trim() || '0';
+          const sep = layer.sourceUrl.includes('?') ? '&' : '?';
+          const wmsTemplate = `${layer.sourceUrl}${sep}SERVICE=WMS&VERSION=1.3.0&REQUEST=GetMap&LAYERS=${encodeURIComponent(
+            wmsLayers
+          )}&STYLES=&FORMAT=image/png&TRANSPARENT=TRUE&CRS=EPSG:3857&WIDTH=256&HEIGHT=256&BBOX={bbox3857}`;
+          renderTiledUrl(wmsTemplate, layerMaxNativeZoom, false);
+        } else {
+          renderTiledUrl(layer.sourceUrl, layerMaxNativeZoom, false);
+
+          // Composite optional transparent overlays (e.g., USGS Imagery Topo Hybrid)
+          if (layer.metadata?.overlayUrls) {
+            try {
+              const overlays = JSON.parse(layer.metadata.overlayUrls) as string[];
+              if (Array.isArray(overlays)) {
+                for (const ovUrl of overlays) {
+                  const ovMaxZ = /basemap\.nationalmap\.gov/i.test(ovUrl) ? 16 : 19;
+                  renderTiledUrl(ovUrl, ovMaxZ, true);
+                }
+              }
+            } catch {
+              // Ignore malformed overlayUrls metadata
             }
           }
         }
@@ -498,39 +616,130 @@ function drawGraticule(
   isDark: boolean
 ): void {
   const bbox = getViewportBBox(vp);
-  const lonSpan = bbox.maxLon - bbox.minLon;
-  const rawStep = lonSpan / 5;
-  const steps = [0.002, 0.005, 0.01, 0.02, 0.05, 0.1, 0.25, 0.5, 1, 2, 5];
-  const step = steps.find((s) => s >= rawStep) ?? 0.02;
+  const lonSpan = Math.max(1e-6, bbox.maxLon - bbox.minLon);
+  const latSpan = Math.max(1e-6, bbox.maxLat - bbox.minLat);
+
+  // Target crisp square grid cells (~135px) across every zoom level (z=2 world to z=22 overzoom)
+  const targetCellPx = Math.max(115, Math.min(170, Math.round(Math.min(vp.width, vp.height) / 4.5)));
 
   ctx.save();
   ctx.strokeStyle = isDark ? 'rgba(148, 163, 184, 0.18)' : 'rgba(15, 23, 42, 0.14)';
   ctx.lineWidth = 1;
   ctx.font = '500 9.5px "IBM Plex Mono", monospace';
-  ctx.fillStyle = isDark ? 'rgba(203, 213, 225, 0.78)' : 'rgba(30, 41, 59, 0.8)';
+  ctx.fillStyle = isDark ? 'rgba(203, 213, 225, 0.82)' : 'rgba(30, 41, 59, 0.84)';
 
-  const firstLon = Math.ceil(bbox.minLon / step) * step;
-  for (let lon = firstLon; lon <= bbox.maxLon; lon += step) {
+  const isProjected =
+    crs === 'EPSG:3857' ||
+    crs === 'EPSG:26917' ||
+    crs === 'EPSG:32617' ||
+    crs === 'EPSG:26918' ||
+    crs === 'EPSG:2284';
+
+  if (isProjected) {
+    const project = (c: LonLat): [number, number] => {
+      if (crs === 'EPSG:26917' || crs === 'EPSG:32617') return lonLatToUTM(c, 17);
+      if (crs === 'EPSG:26918') return lonLatToUTM(c, 18);
+      if (crs === 'EPSG:2284') return lonLatToVAStatePlane(c);
+      return lonLatToWebMercator(c);
+    };
+    const unit = crs === 'EPSG:2284' ? 'ft' : 'm';
+    const [xMin] = project([bbox.minLon, vp.center[1]]);
+    const [xMax] = project([bbox.maxLon, vp.center[1]]);
+    const [, yMin] = project([vp.center[0], Math.max(-85, bbox.minLat)]);
+    const [, yMax] = project([vp.center[0], Math.min(85, bbox.maxLat)]);
+    const xSpan = Math.max(1, Math.abs(xMax - xMin));
+    const ySpan = Math.max(1, Math.abs(yMax - yMin));
+
+    // Strictly even numbers divisible by 10 (meters or feet)
+    const projSteps = [
+      10, 20, 50, 100, 200, 500,
+      1000, 2000, 5000, 10000, 20000, 50000,
+      100000, 200000, 500000, 1000000, 2000000, 5000000,
+    ];
+    const rawStep = Math.max(
+      (xSpan / Math.max(1, vp.width)) * targetCellPx,
+      (ySpan / Math.max(1, vp.height)) * targetCellPx
+    );
+    const step = projSteps.find((s) => s >= rawStep) ?? projSteps[projSteps.length - 1];
+
+    const firstX = Math.ceil(Math.min(xMin, xMax) / step) * step;
+    const endX = Math.max(xMin, xMax);
+    let xCount = 0;
+    for (let x = firstX; x <= endX + 1e-6 && xCount < 40; x += step, xCount++) {
+      const t = (x - xMin) / (xMax - xMin || 1);
+      const sx = t * vp.width;
+      if (sx < 0 || sx > vp.width) continue;
+      ctx.beginPath();
+      ctx.moveTo(sx, 0);
+      ctx.lineTo(sx, vp.height);
+      ctx.stroke();
+
+      ctx.textAlign = 'center';
+      ctx.fillText(`${Math.round(x).toLocaleString()}${unit}`, sx, 13);
+    }
+
+    const firstY = Math.ceil(Math.min(yMin, yMax) / step) * step;
+    const endY = Math.max(yMin, yMax);
+    let yCount = 0;
+    for (let y = firstY; y <= endY + 1e-6 && yCount < 40; y += step, yCount++) {
+      const t = (y - yMin) / (yMax - yMin || 1);
+      const sy = (1 - t) * vp.height;
+      if (sy < 0 || sy > vp.height) continue;
+      ctx.beginPath();
+      ctx.moveTo(0, sy);
+      ctx.lineTo(vp.width, sy);
+      ctx.stroke();
+
+      ctx.textAlign = 'left';
+      ctx.fillText(`${Math.round(y).toLocaleString()}${unit}`, 6, sy - 4);
+    }
+
+    ctx.restore();
+    return;
+  }
+
+  // Geographic CRS: clean even / divisible-by-10 degree, minute, and second intervals
+  const geoSteps = [
+    0.1 / 3600, 0.2 / 3600, 1 / 3600, 2 / 3600,
+    10 / 3600, 20 / 3600, 30 / 3600,
+    2 / 60, 10 / 60, 20 / 60, 30 / 60,
+    2, 10, 20, 30, 40, 60,
+  ];
+  const pickStep = (raw: number) => geoSteps.find((s) => s >= raw) ?? geoSteps[geoSteps.length - 1];
+
+  const lonStep = pickStep((lonSpan / Math.max(1, vp.width)) * targetCellPx);
+  const latStep = pickStep((latSpan / Math.max(1, vp.height)) * targetCellPx);
+
+  const minLonClamped = Math.max(-180, bbox.minLon);
+  const maxLonClamped = Math.min(180, bbox.maxLon);
+  const firstLon = Math.ceil(minLonClamped / lonStep) * lonStep;
+  let lonCount = 0;
+  for (let lon = firstLon; lon <= maxLonClamped + 1e-9 && lonCount < 40; lon += lonStep, lonCount++) {
     const [sx] = lonLatToScreen([lon, vp.center[1]], vp);
+    if (sx < 0 || sx > vp.width) continue;
     ctx.beginPath();
     ctx.moveTo(sx, 0);
     ctx.lineTo(sx, vp.height);
     ctx.stroke();
 
-    const lbl = formatGraticuleLabel(lon, 'lon', crs);
+    const lbl = formatGraticuleLabel(lon, 'lon', crs, lonStep, vp.center);
     ctx.textAlign = 'center';
     ctx.fillText(lbl, sx, 13);
   }
 
-  const firstLat = Math.ceil(bbox.minLat / step) * step;
-  for (let lat = firstLat; lat <= bbox.maxLat; lat += step) {
+  const minLatClamped = Math.max(-85, bbox.minLat);
+  const maxLatClamped = Math.min(85, bbox.maxLat);
+  const firstLat = Math.ceil(minLatClamped / latStep) * latStep;
+  let latCount = 0;
+  for (let lat = firstLat; lat <= maxLatClamped + 1e-9 && latCount < 40; lat += latStep, latCount++) {
     const [, sy] = lonLatToScreen([vp.center[0], lat], vp);
+    if (sy < 0 || sy > vp.height) continue;
     ctx.beginPath();
     ctx.moveTo(0, sy);
     ctx.lineTo(vp.width, sy);
     ctx.stroke();
 
-    const lbl = formatGraticuleLabel(lat, 'lat', crs);
+    const lbl = formatGraticuleLabel(lat, 'lat', crs, latStep, vp.center);
     ctx.textAlign = 'left';
     ctx.fillText(lbl, 6, sy - 4);
   }

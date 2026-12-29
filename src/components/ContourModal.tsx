@@ -7,46 +7,57 @@ interface ContourModalProps {
   currentViewBBox: BBox;
   drawnBBox: BBox | null;
   offlineMode: boolean;
+  defaultUnit?: 'm' | 'ft';
   onRequestDrawBBox: () => void;
   onAddContourLayer: (layer: GISLayer, summary: string) => void;
   onClose: () => void;
 }
 
-const PRESET_INTERVALS: Array<{ label: string; value: number; unit: 'm' | 'ft' }> = [
-  { label: '1 m', value: 1, unit: 'm' },
-  { label: '2 m', value: 2, unit: 'm' },
-  { label: '5 m', value: 5, unit: 'm' },
-  { label: '10 m', value: 10, unit: 'm' },
-  { label: '20 m', value: 20, unit: 'm' },
-  { label: '40 ft', value: 40, unit: 'ft' },
-];
+const METRIC_PRESETS: number[] = [1, 2, 5, 10, 20, 50];
+const IMPERIAL_PRESETS: number[] = [2, 5, 10, 20, 40, 100];
 
 export const ContourModal: React.FC<ContourModalProps> = ({
   currentViewBBox,
   drawnBBox,
   offlineMode,
+  defaultUnit = 'm',
   onRequestDrawBBox,
   onAddContourLayer,
   onClose,
 }) => {
   const [extentMode, setExtentMode] = useState<'view' | 'drawn'>(drawnBBox ? 'drawn' : 'view');
-  const [intervalValue, setIntervalValue] = useState<number>(10);
-  const [intervalUnit, setIntervalUnit] = useState<'m' | 'ft'>('m');
+  const [intervalUnit, setIntervalUnit] = useState<'m' | 'ft'>(defaultUnit);
+  const [intervalValue, setIntervalValue] = useState<number>(defaultUnit === 'ft' ? 20 : 10);
   const [indexEvery, setIndexEvery] = useState<number>(5);
   const [smooth, setSmooth] = useState<boolean>(true);
   const [useLive3DEP, setUseLive3DEP] = useState<boolean>(!offlineMode);
   const [minorColor, setMinorColor] = useState<string>('#c27849');
   const [indexColor, setIndexColor] = useState<string>('#f59e0b');
-  const [layerName, setLayerName] = useState<string>('USGS 3DEP Contours (10m)');
+  const [layerName, setLayerName] = useState<string>(
+    `USGS 3DEP Contours (${defaultUnit === 'ft' ? 20 : 10}${defaultUnit})`
+  );
   const [running, setRunning] = useState(false);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
 
   const activeBBox = extentMode === 'drawn' && drawnBBox ? drawnBBox : currentViewBBox;
+  const activePresets = intervalUnit === 'ft' ? IMPERIAL_PRESETS : METRIC_PRESETS;
 
   const applyPreset = (value: number, unit: 'm' | 'ft') => {
     setIntervalValue(value);
     setIntervalUnit(unit);
     setLayerName(`USGS 3DEP Contours (${value}${unit})`);
+  };
+
+  const handleUnitChange = (nextUnit: 'm' | 'ft') => {
+    if (nextUnit === intervalUnit) return;
+    const nextPresets = nextUnit === 'ft' ? IMPERIAL_PRESETS : METRIC_PRESETS;
+    // Pick the closest preset in the new unit system if the current value matches a preset
+    const prevPresets = intervalUnit === 'ft' ? IMPERIAL_PRESETS : METRIC_PRESETS;
+    const prevIdx = prevPresets.indexOf(intervalValue);
+    const nextVal = prevIdx >= 0 ? nextPresets[prevIdx] : intervalValue;
+    setIntervalUnit(nextUnit);
+    setIntervalValue(nextVal);
+    setLayerName(`USGS 3DEP Contours (${nextVal}${nextUnit})`);
   };
 
   const handleGenerate = async () => {
@@ -193,21 +204,21 @@ export const ContourModal: React.FC<ContourModalProps> = ({
           {/* Interval Presets + Custom */}
           <div className="space-y-2">
             <label className="block font-medium text-slate-700 dark:text-slate-200">
-              Contour Interval
+              Contour Interval ({intervalUnit === 'ft' ? 'Feet' : 'Meters'})
             </label>
             <div className="flex flex-wrap gap-1.5">
-              {PRESET_INTERVALS.map((p) => (
+              {activePresets.map((val) => (
                 <button
-                  key={p.label}
+                  key={`${val}-${intervalUnit}`}
                   type="button"
-                  onClick={() => applyPreset(p.value, p.unit)}
+                  onClick={() => applyPreset(val, intervalUnit)}
                   className={`px-2.5 py-1 rounded border font-mono text-[11px] ${
-                    intervalValue === p.value && intervalUnit === p.unit
+                    intervalValue === val
                       ? 'bg-emerald-600 text-white border-emerald-500'
                       : 'bg-slate-50 dark:bg-slate-900 border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-200'
                   }`}
                 >
-                  {p.label}
+                  {val} {intervalUnit}
                 </button>
               ))}
             </div>
@@ -228,14 +239,10 @@ export const ContourModal: React.FC<ContourModalProps> = ({
                 />
               </label>
               <label className="space-y-1">
-                <span className="text-[11px] text-slate-500 dark:text-slate-400">Unit</span>
+                <span className="text-[11px] text-slate-500 dark:text-slate-400">Elevation Unit</span>
                 <select
                   value={intervalUnit}
-                  onChange={(e) => {
-                    const u = e.target.value as 'm' | 'ft';
-                    setIntervalUnit(u);
-                    setLayerName(`USGS 3DEP Contours (${intervalValue}${u})`);
-                  }}
+                  onChange={(e) => handleUnitChange(e.target.value as 'm' | 'ft')}
                   className="w-full px-2 py-1 rounded bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700"
                 >
                   <option value="m">Meters (m)</option>

@@ -43,7 +43,7 @@ export const PrintComposerModal: React.FC<PrintComposerModalProps> = ({
 
   const [config, setConfig] = useState<PrintLayoutConfig>({
     title: projectName,
-    subtitle: 'Buchanan County, VA · USGS 3DEP Topographic Sheet',
+    subtitle: 'TopoPress GIS Map Sheet',
     author: 'TopoPress GIS Cartography',
     paperSize: 'Letter',
     customWidthMm: 250,

@@ -6,6 +6,7 @@ import {
   Info,
   Palette,
   PanelRightClose,
+  Plus,
   RefreshCw,
   ShieldCheck,
   Trash2,
@@ -33,7 +34,10 @@ interface InspectorPanelProps {
   cacheDirectory: string;
   onUpdateLayer: (id: string, patch: Partial<GISLayer>) => void;
   onSelectBookmark: (bm: Bookmark) => void;
+  onAddBookmark: () => void;
+  onDeleteBookmark: (id: string) => void;
   onStartProfileTool: () => void;
+  onOpenProfileWindow: () => void;
   onClearProfile: () => void;
   onVectorOp: (op: 'buffer' | 'simplify' | 'merge' | 'dissolve' | 'clip') => void;
   onToggleOffline: () => void;
@@ -53,7 +57,10 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
   cacheDirectory,
   onUpdateLayer,
   onSelectBookmark,
+  onAddBookmark,
+  onDeleteBookmark,
   onStartProfileTool,
+  onOpenProfileWindow,
   onClearProfile,
   onVectorOp,
   onToggleOffline,
@@ -73,82 +80,66 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
     });
   };
 
-  // Compute SVG points for elevation profile cross-section
-  const renderProfileSVG = () => {
-    if (profileSamples.length < 2) {
-      return (
-        <div className="p-4 border border-dashed border-slate-300 dark:border-slate-700 rounded text-center space-y-2">
-          <p className="text-xs text-slate-500 dark:text-slate-400">
-            Draw a line across the 2D map to sample USGS 3DEP terrain elevation and line-of-sight visibility.
-          </p>
+  // Compact launcher for the floating draggable Terrain Elevation & LOS Profile window
+  const renderProfileLauncher = () => {
+    const hasProfile = profileSamples.length >= 2;
+    const totalDistM = hasProfile ? profileSamples[profileSamples.length - 1].distanceM : 0;
+    const distText =
+      units === 'imperial'
+        ? totalDistM * 3.28084 >= 5280
+          ? `${((totalDistM * 3.28084) / 5280).toFixed(2)} mi`
+          : `${Math.round(totalDistM * 3.28084)} ft`
+        : totalDistM >= 1000
+          ? `${(totalDistM / 1000).toFixed(2)} km`
+          : `${Math.round(totalDistM)} m`;
+
+    return (
+      <div className="p-3 border border-slate-200 dark:border-slate-800 rounded bg-slate-50 dark:bg-slate-900/60 space-y-2">
+        <div className="flex items-center justify-between gap-2">
+          <span className="text-xs font-semibold text-slate-800 dark:text-slate-100">
+            Terrain LOS Profile
+          </span>
+          {hasProfile && (
+            <span className="text-[10.5px] font-mono tabular-nums text-emerald-600 dark:text-emerald-400">
+              {distText}
+            </span>
+          )}
+        </div>
+        <p className="text-[11px] text-slate-500 dark:text-slate-400">
+          {hasProfile
+            ? 'Open the floating profile window to hover along the line, place named points, or export to PDF.'
+            : 'Draw a line across the 2D map to sample USGS 3DEP terrain elevation and open the interactive profile window.'}
+        </p>
+        <div className="flex flex-wrap gap-1.5">
+          {hasProfile && (
+            <button
+              type="button"
+              onClick={onOpenProfileWindow}
+              className="flex-1 px-2.5 py-1.5 text-xs font-medium rounded bg-emerald-600 hover:bg-emerald-700 text-white"
+            >
+              Open Profile Window
+            </button>
+          )}
           <button
             type="button"
             onClick={onStartProfileTool}
-            className="px-3 py-1.5 text-xs font-medium rounded bg-emerald-600 hover:bg-emerald-700 text-white"
+            className={`px-2.5 py-1.5 text-xs font-medium rounded ${
+              hasProfile
+                ? 'border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800'
+                : 'w-full bg-emerald-600 hover:bg-emerald-700 text-white'
+            }`}
           >
-            Draw Elevation Profile
+            {hasProfile ? 'Draw New' : 'Draw Elevation Profile'}
           </button>
-        </div>
-      );
-    }
-
-    const w = 248;
-    const h = 112;
-    const pad = 10;
-    const minE = Math.min(...profileSamples.map((s) => s.elevationM)) - 15;
-    const maxE = Math.max(...profileSamples.map((s) => s.elevationM)) + 15;
-    const maxD = Math.max(1, profileSamples[profileSamples.length - 1].distanceM);
-
-    const toX = (d: number) => pad + (d / maxD) * (w - pad * 2);
-    const toY = (e: number) => h - pad - ((e - minE) / Math.max(1, maxE - minE)) * (h - pad * 2);
-
-    const terrainPts = profileSamples.map((s) => `${toX(s.distanceM).toFixed(1)},${toY(s.elevationM).toFixed(1)}`).join(' ');
-    const areaPts = `${toX(0)},${h - pad} ${terrainPts} ${toX(maxD)},${h - pad}`;
-
-    const losStart = profileSamples[0];
-    const losEnd = profileSamples[profileSamples.length - 1];
-    const visibleRatio = Math.round(
-      (profileSamples.filter((s) => s.visibleFromStart).length / profileSamples.length) * 100
-    );
-
-    const fmtElev = (m: number) => (units === 'imperial' ? `${Math.round(m * 3.28084)} ft` : `${m.toFixed(1)} m`);
-
-    return (
-      <div className="space-y-2">
-        <div className="flex items-center justify-between text-[11px]">
-          <span className="font-medium text-slate-700 dark:text-slate-200">3DEP Cross-Section</span>
-          <button
-            type="button"
-            onClick={onClearProfile}
-            className="text-slate-500 hover:text-rose-500"
-          >
-            Clear
-          </button>
-        </div>
-        <svg viewBox={`0 0 ${w} ${h}`} className="w-full h-28 rounded bg-slate-100 dark:bg-slate-950 border border-slate-200 dark:border-slate-800">
-          <polygon points={areaPts} fill="rgba(16, 185, 129, 0.22)" />
-          <polyline points={terrainPts} fill="none" stroke="#10b981" strokeWidth="1.8" />
-          <line
-            x1={toX(0)}
-            y1={toY(losStart.losHeightM ?? losStart.elevationM)}
-            x2={toX(maxD)}
-            y2={toY(losEnd.losHeightM ?? losEnd.elevationM)}
-            stroke="#f97316"
-            strokeWidth="1.2"
-            strokeDasharray="4 3"
-          />
-        </svg>
-        <div className="grid grid-cols-2 gap-2 text-[11px] font-mono tabular-nums">
-          <div className="p-1.5 rounded bg-slate-100 dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
-            <div className="text-[10px] text-slate-500">Min / Max</div>
-            <div className="text-slate-800 dark:text-slate-100">
-              {fmtElev(minE + 15)} / {fmtElev(maxE - 15)}
-            </div>
-          </div>
-          <div className="p-1.5 rounded bg-slate-100 dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
-            <div className="text-[10px] text-slate-500">LOS Clear</div>
-            <div className="text-emerald-600 dark:text-emerald-400">{visibleRatio}% visible</div>
-          </div>
+          {hasProfile && (
+            <button
+              type="button"
+              onClick={onClearProfile}
+              className="px-2 py-1.5 text-xs font-medium rounded text-slate-500 hover:text-rose-500"
+            >
+              Clear
+            </button>
+          )}
         </div>
       </div>
     );
@@ -438,10 +429,45 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                 </div>
               </div>
             ) : (
-              <div className="space-y-2">
+              <div className="space-y-3">
                 <h3 className="text-xs font-semibold text-slate-800 dark:text-slate-100">
-                  Online Service Metadata
+                  Online Service Settings
                 </h3>
+                {activeLayer.kind === 'wms' && (
+                  <div className="space-y-2">
+                    {activeLayer.sourceUrl?.includes('3DEPElevation') && (
+                      <label className="block space-y-1">
+                        <span className="text-[11px] font-medium text-slate-600 dark:text-slate-300">
+                          USGS 3DEP Elevation Renderer
+                        </span>
+                        <select
+                          value={activeLayer.wmsLayers ?? '3DEPElevation:Hillshade Multidirectional'}
+                          onChange={(e) => onUpdateLayer(activeLayer.id, { wmsLayers: e.target.value })}
+                          className="w-full px-2 py-1.5 text-xs rounded bg-slate-50 dark:bg-slate-900 border border-slate-300 dark:border-slate-700 text-slate-900 dark:text-slate-100"
+                        >
+                          <option value="3DEPElevation:Hillshade Multidirectional">Multidirectional Hillshade</option>
+                          <option value="3DEPElevation:Hillshade Elevation Tinted">Elevation Tinted Hillshade</option>
+                          <option value="3DEPElevation:Hillshade Gray">Hillshade Gray</option>
+                          <option value="3DEPElevation:Slope Map">Slope Map</option>
+                          <option value="3DEPElevation:Aspect Map">Aspect Map</option>
+                          <option value="3DEPElevation:Contour Smoothed 25">Smoothed 25m Contours</option>
+                          <option value="3DEPElevation:Preset 10ft Contour Interval">10ft Contour Interval</option>
+                        </select>
+                      </label>
+                    )}
+                    <label className="block space-y-1">
+                      <span className="text-[11px] text-slate-500 dark:text-slate-400">
+                        WMS LAYERS Parameter
+                      </span>
+                      <input
+                        type="text"
+                        value={activeLayer.wmsLayers ?? ''}
+                        onChange={(e) => onUpdateLayer(activeLayer.id, { wmsLayers: e.target.value })}
+                        className="w-full px-2 py-1 text-[11px] font-mono rounded bg-slate-50 dark:bg-slate-900 border border-slate-300 dark:border-slate-700 text-slate-900 dark:text-slate-100"
+                      />
+                    </label>
+                  </div>
+                )}
                 <div className="space-y-1 text-[11px] font-mono break-all text-slate-600 dark:text-slate-400">
                   <div>Format: {activeLayer.format}</div>
                   <div>CRS: {activeLayer.crs}</div>
@@ -460,7 +486,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
             </h3>
             {!selectedFeature ? (
               <p className="text-slate-500 dark:text-slate-400">
-                Use the Select (V) or Identify (I) tool and click any parcel, road, stream, or benchmark on the map.
+                Use the Select (V) or Identify (I) tool and click any vector feature on the map.
               </p>
             ) : (
               <div className="space-y-2">
@@ -484,30 +510,58 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
 
         {tab === 'terrain' && (
           <div className="space-y-4">
-            {renderProfileSVG()}
+            {renderProfileLauncher()}
 
             <div className="pt-3 border-t border-slate-200 dark:border-slate-800 space-y-2">
-              <div className="flex items-center gap-1.5 text-xs font-semibold text-slate-800 dark:text-slate-100">
-                <BookmarkIcon className="w-3.5 h-3.5 text-emerald-500" />
-                <span>Spatial Fly-to Bookmarks</span>
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5 text-xs font-semibold text-slate-800 dark:text-slate-100">
+                  <BookmarkIcon className="w-3.5 h-3.5 text-emerald-500" />
+                  <span>Spatial Bookmarks</span>
+                </div>
+                <button
+                  type="button"
+                  onClick={onAddBookmark}
+                  className="px-2 py-0.5 text-[11px] font-medium rounded border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-200 flex items-center gap-1"
+                >
+                  <Plus className="w-3 h-3" />
+                  <span>Save View</span>
+                </button>
               </div>
-              <div className="space-y-1.5">
-                {bookmarks.map((bm) => (
-                  <button
-                    key={bm.id}
-                    type="button"
-                    onClick={() => onSelectBookmark(bm)}
-                    className="w-full text-left p-2 rounded border border-slate-200 dark:border-slate-800 hover:border-emerald-500 hover:bg-slate-50 dark:hover:bg-slate-800/50 transition-colors"
-                  >
-                    <div className="font-medium text-slate-800 dark:text-slate-100 text-xs">
-                      {bm.name}
+              {bookmarks.length === 0 ? (
+                <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                  No bookmarks saved yet. Click Save View to bookmark the current extent.
+                </p>
+              ) : (
+                <div className="space-y-1.5">
+                  {bookmarks.map((bm) => (
+                    <div
+                      key={bm.id}
+                      className="group flex items-start gap-1 p-2 rounded border border-slate-200 dark:border-slate-800 hover:border-emerald-500 hover:bg-slate-50 dark:hover:bg-slate-800/50 transition-colors"
+                    >
+                      <button
+                        type="button"
+                        onClick={() => onSelectBookmark(bm)}
+                        className="flex-1 text-left min-w-0"
+                      >
+                        <div className="font-medium text-slate-800 dark:text-slate-100 text-xs truncate">
+                          {bm.name}
+                        </div>
+                        <div className="text-[10.5px] text-slate-500 dark:text-slate-400 mt-0.5 font-mono tabular-nums">
+                          {bm.description}
+                        </div>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => onDeleteBookmark(bm.id)}
+                        title="Delete Bookmark"
+                        className="opacity-0 group-hover:opacity-100 p-0.5 text-slate-400 hover:text-rose-500 transition-opacity shrink-0"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
                     </div>
-                    <div className="text-[10.5px] text-slate-500 dark:text-slate-400 mt-0.5">
-                      {bm.description}
-                    </div>
-                  </button>
-                ))}
-              </div>
+                  ))}
+                </div>
+              )}
             </div>
           </div>
         )}
