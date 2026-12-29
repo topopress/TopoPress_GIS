@@ -165,6 +165,8 @@ export interface AppSettings {
     leftLayers: boolean;
     rightInspector: boolean;
     bottomAttributes: boolean;
+    leftLayersWidth: number;
+    rightInspectorWidth: number;
   };
   shortcuts: KeyboardShortcut[];
 }

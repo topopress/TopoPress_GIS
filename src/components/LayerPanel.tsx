@@ -6,6 +6,7 @@ import {
   GripVertical,
   Layers,
   Mountain,
+  PanelLeftClose,
   Plus,
   Search,
   Table2,
@@ -15,6 +16,7 @@ import {
 import type { BlendMode, GISLayer } from '../gis/types';
 
 interface LayerPanelProps {
+  width: number;
   layers: GISLayer[];
   activeLayerId: string | null;
   onSelectLayer: (id: string) => void;
@@ -26,6 +28,7 @@ interface LayerPanelProps {
   onOpenAttributeTable: (id: string) => void;
   onOpenOnlineCatalog: () => void;
   onImportFile: () => void;
+  onCollapse: () => void;
 }
 
 const BLEND_MODES: Array<{ value: BlendMode; label: string }> = [
@@ -38,6 +41,7 @@ const BLEND_MODES: Array<{ value: BlendMode; label: string }> = [
 ];
 
 export const LayerPanel: React.FC<LayerPanelProps> = ({
+  width,
   layers,
   activeLayerId,
   onSelectLayer,
@@ -49,6 +53,7 @@ export const LayerPanel: React.FC<LayerPanelProps> = ({
   onOpenAttributeTable,
   onOpenOnlineCatalog,
   onImportFile,
+  onCollapse,
 }) => {
   const [filter, setFilter] = useState('');
   const [dragIdx, setDragIdx] = useState<number | null>(null);
@@ -97,16 +102,19 @@ export const LayerPanel: React.FC<LayerPanelProps> = ({
   };
 
   return (
-    <aside className="w-[272px] shrink-0 flex flex-col bg-white dark:bg-[#131922] border-r border-slate-300 dark:border-slate-800 select-none overflow-hidden">
+    <aside
+      style={{ width }}
+      className="shrink-0 flex flex-col bg-white dark:bg-[#131922] select-none overflow-hidden"
+    >
       {/* Header */}
       <div className="px-3 py-2 flex items-center justify-between border-b border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-[#161d28]">
-        <div className="flex items-center gap-1.5">
-          <Layers className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
-          <h2 className="text-xs font-semibold text-slate-800 dark:text-slate-100">
+        <div className="flex items-center gap-1.5 min-w-0">
+          <Layers className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400 shrink-0" />
+          <h2 className="text-xs font-semibold text-slate-800 dark:text-slate-100 truncate">
             Layers ({layers.length})
           </h2>
         </div>
-        <div className="flex items-center gap-1">
+        <div className="flex items-center gap-1 shrink-0">
           <button
             type="button"
             onClick={onImportFile}
@@ -122,6 +130,14 @@ export const LayerPanel: React.FC<LayerPanelProps> = ({
             className="p-1 rounded text-emerald-600 dark:text-emerald-400 hover:bg-slate-200 dark:hover:bg-slate-800"
           >
             <Plus className="w-3.5 h-3.5" />
+          </button>
+          <button
+            type="button"
+            onClick={onCollapse}
+            title="Collapse Layers Panel"
+            className="p-1 rounded text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white hover:bg-slate-200 dark:hover:bg-slate-800"
+          >
+            <PanelLeftClose className="w-3.5 h-3.5" />
           </button>
         </div>
       </div>

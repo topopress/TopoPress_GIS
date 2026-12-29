@@ -4,6 +4,7 @@
  */
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { PanelLeftOpen, PanelRightOpen } from 'lucide-react';
 import type {
   AppSettings,
   BBox,
@@ -121,6 +122,50 @@ export default function App() {
   const fileInputRef = useRef<HTMLInputElement>(null);
   const projectInputRef = useRef<HTMLInputElement>(null);
   const canvasExportRef = useRef<HTMLCanvasElement | null>(null);
+  const [resizingSide, setResizingSide] = useState<'left' | 'right' | null>(null);
+
+  const startPanelResize = useCallback(
+    (side: 'left' | 'right', e: React.MouseEvent) => {
+      e.preventDefault();
+      const startX = e.clientX;
+      const startWidth =
+        side === 'left'
+          ? settings.docks.leftLayersWidth
+          : settings.docks.rightInspectorWidth;
+      setResizingSide(side);
+      document.body.style.cursor = 'col-resize';
+      document.body.style.userSelect = 'none';
+
+      const onMove = (ev: MouseEvent) => {
+        const delta = ev.clientX - startX;
+        if (side === 'left') {
+          const nextW = Math.max(190, Math.min(480, Math.round(startWidth + delta)));
+          setSettings((s) => ({
+            ...s,
+            docks: { ...s.docks, leftLayersWidth: nextW },
+          }));
+        } else {
+          const nextW = Math.max(220, Math.min(520, Math.round(startWidth - delta)));
+          setSettings((s) => ({
+            ...s,
+            docks: { ...s.docks, rightInspectorWidth: nextW },
+          }));
+        }
+      };
+
+      const onUp = () => {
+        setResizingSide(null);
+        document.body.style.cursor = '';
+        document.body.style.userSelect = '';
+        window.removeEventListener('mousemove', onMove);
+        window.removeEventListener('mouseup', onUp);
+      };
+
+      window.addEventListener('mousemove', onMove);
+      window.addEventListener('mouseup', onUp);
+    },
+    [settings.docks.leftLayersWidth, settings.docks.rightInspectorWidth]
+  );
 
   const notify = useCallback((msg: string) => {
     setToast(msg);
@@ -902,25 +947,62 @@ export default function App() {
 
       {/* 3. Main Dockable GIS Workspace */}
       <div className="flex-1 flex min-h-0 overflow-hidden">
-        {/* Left Dock: Hierarchical Layer Manager */}
-        {settings.docks.leftLayers && (
-          <LayerPanel
-            layers={layers}
-            activeLayerId={activeLayerId}
-            onSelectLayer={setActiveLayerId}
-            onToggleVisibility={handleToggleVisibility}
-            onUpdateLayer={handleUpdateLayer}
-            onReorderLayers={handleReorderLayers}
-            onDeleteLayer={handleDeleteLayer}
-            onZoomToLayer={handleZoomToLayer}
-            onOpenAttributeTable={(id) => {
-              setAttributeLayerId(id);
-              setActiveLayerId(id);
-              setSettings((s) => ({ ...s, docks: { ...s.docks, bottomAttributes: true } }));
-            }}
-            onOpenOnlineCatalog={() => setShowOnlineModal(true)}
-            onImportFile={() => fileInputRef.current?.click()}
-          />
+        {/* Left Dock: Hierarchical Layer Manager (Collapsible & Resizable) */}
+        {settings.docks.leftLayers ? (
+          <>
+            <LayerPanel
+              width={settings.docks.leftLayersWidth}
+              layers={layers}
+              activeLayerId={activeLayerId}
+              onSelectLayer={setActiveLayerId}
+              onToggleVisibility={handleToggleVisibility}
+              onUpdateLayer={handleUpdateLayer}
+              onReorderLayers={handleReorderLayers}
+              onDeleteLayer={handleDeleteLayer}
+              onZoomToLayer={handleZoomToLayer}
+              onOpenAttributeTable={(id) => {
+                setAttributeLayerId(id);
+                setActiveLayerId(id);
+                setSettings((s) => ({ ...s, docks: { ...s.docks, bottomAttributes: true } }));
+              }}
+              onOpenOnlineCatalog={() => setShowOnlineModal(true)}
+              onImportFile={() => fileInputRef.current?.click()}
+              onCollapse={() =>
+                setSettings((s) => ({ ...s, docks: { ...s.docks, leftLayers: false } }))
+              }
+            />
+            <div
+              role="separator"
+              aria-orientation="vertical"
+              aria-label="Resize Layers Panel"
+              title="Drag to resize Layers panel"
+              onMouseDown={(e) => startPanelResize('left', e)}
+              className={`w-1.5 shrink-0 cursor-col-resize border-r border-slate-300 dark:border-slate-800 transition-colors ${
+                resizingSide === 'left'
+                  ? 'bg-emerald-500/60'
+                  : 'bg-transparent hover:bg-emerald-500/40'
+              }`}
+            />
+          </>
+        ) : (
+          <div className="w-7 shrink-0 flex flex-col items-center py-2 bg-slate-50 dark:bg-[#131922] border-r border-slate-300 dark:border-slate-800 select-none">
+            <button
+              type="button"
+              onClick={() =>
+                setSettings((s) => ({ ...s, docks: { ...s.docks, leftLayers: true } }))
+              }
+              title="Expand Layers Panel"
+              className="p-1 rounded text-slate-500 dark:text-slate-400 hover:text-emerald-600 dark:hover:text-emerald-400 hover:bg-slate-200 dark:hover:bg-slate-800"
+            >
+              <PanelLeftOpen className="w-3.5 h-3.5" />
+            </button>
+            <span
+              className="mt-3 text-[10px] font-semibold tracking-wider text-slate-500 dark:text-slate-400"
+              style={{ writingMode: 'vertical-rl', transform: 'rotate(180deg)' }}
+            >
+              Layers
+            </span>
+          </div>
         )}
 
         {/* Center Viewport + Bottom Attribute Dock */}
@@ -1030,30 +1112,67 @@ export default function App() {
           )}
         </main>
 
-        {/* Right Dock: Symbology, Shaders, Feature Inspector, Terrain Profile & Offline Cache */}
-        {settings.docks.rightInspector && (
-          <InspectorPanel
-            activeLayer={activeLayer}
-            selectedFeature={selectedFeatureInfo}
-            bookmarks={SAMPLE_BOOKMARKS}
-            profileSamples={profileSamples}
-            units={settings.units}
-            offlineMode={settings.offlineMode}
-            cacheDirectory={settings.cacheDirectory}
-            onUpdateLayer={handleUpdateLayer}
-            onSelectBookmark={(bm) => {
-              setActiveBookmark(bm);
-              setCenter(bm.center);
-              setZoom(bm.zoom);
-            }}
-            onStartProfileTool={() => setActiveTool('elevation-profile')}
-            onClearProfile={() => {
-              setProfileLine(null);
-              setProfileSamples([]);
-            }}
-            onVectorOp={handleVectorOp}
-            onToggleOffline={() => setSettings((s) => ({ ...s, offlineMode: !s.offlineMode }))}
-          />
+        {/* Right Dock: Symbology, Shaders, Feature Inspector, Terrain Profile & Offline Cache (Collapsible & Resizable) */}
+        {settings.docks.rightInspector ? (
+          <>
+            <div
+              role="separator"
+              aria-orientation="vertical"
+              aria-label="Resize Inspector Panel"
+              title="Drag to resize Inspector panel"
+              onMouseDown={(e) => startPanelResize('right', e)}
+              className={`w-1.5 shrink-0 cursor-col-resize border-l border-slate-300 dark:border-slate-800 transition-colors ${
+                resizingSide === 'right'
+                  ? 'bg-emerald-500/60'
+                  : 'bg-transparent hover:bg-emerald-500/40'
+              }`}
+            />
+            <InspectorPanel
+              width={settings.docks.rightInspectorWidth}
+              activeLayer={activeLayer}
+              selectedFeature={selectedFeatureInfo}
+              bookmarks={SAMPLE_BOOKMARKS}
+              profileSamples={profileSamples}
+              units={settings.units}
+              offlineMode={settings.offlineMode}
+              cacheDirectory={settings.cacheDirectory}
+              onUpdateLayer={handleUpdateLayer}
+              onSelectBookmark={(bm) => {
+                setActiveBookmark(bm);
+                setCenter(bm.center);
+                setZoom(bm.zoom);
+              }}
+              onStartProfileTool={() => setActiveTool('elevation-profile')}
+              onClearProfile={() => {
+                setProfileLine(null);
+                setProfileSamples([]);
+              }}
+              onVectorOp={handleVectorOp}
+              onToggleOffline={() => setSettings((s) => ({ ...s, offlineMode: !s.offlineMode }))}
+              onCollapse={() =>
+                setSettings((s) => ({ ...s, docks: { ...s.docks, rightInspector: false } }))
+              }
+            />
+          </>
+        ) : (
+          <div className="w-7 shrink-0 flex flex-col items-center py-2 bg-slate-50 dark:bg-[#131922] border-l border-slate-300 dark:border-slate-800 select-none">
+            <button
+              type="button"
+              onClick={() =>
+                setSettings((s) => ({ ...s, docks: { ...s.docks, rightInspector: true } }))
+              }
+              title="Expand Inspector Panel (Style / Inspect / Terrain / Offline)"
+              className="p-1 rounded text-slate-500 dark:text-slate-400 hover:text-emerald-600 dark:hover:text-emerald-400 hover:bg-slate-200 dark:hover:bg-slate-800"
+            >
+              <PanelRightOpen className="w-3.5 h-3.5" />
+            </button>
+            <span
+              className="mt-3 text-[10px] font-semibold tracking-wider text-slate-500 dark:text-slate-400"
+              style={{ writingMode: 'vertical-rl' }}
+            >
+              Inspector
+            </span>
+          </div>
         )}
       </div>
 

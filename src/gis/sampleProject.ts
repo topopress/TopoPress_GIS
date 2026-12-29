@@ -49,6 +49,8 @@ export const DEFAULT_SETTINGS: AppSettings = {
     leftLayers: true,
     rightInspector: true,
     bottomAttributes: false,
+    leftLayersWidth: 272,
+    rightInspectorWidth: 288,
   },
   shortcuts: DEFAULT_SHORTCUTS,
 };

@@ -5,6 +5,7 @@ import {
   HardDrive,
   Info,
   Palette,
+  PanelRightClose,
   RefreshCw,
   ShieldCheck,
   Trash2,
@@ -22,6 +23,7 @@ import { ENGINE_ADAPTERS } from '../gis/geoprocessing';
 import { tileCache } from '../gis/onlineCatalog';
 
 interface InspectorPanelProps {
+  width: number;
   activeLayer: GISLayer | null;
   selectedFeature: { layer: GISLayer; feature: GeoFeature } | null;
   bookmarks: Bookmark[];
@@ -35,11 +37,13 @@ interface InspectorPanelProps {
   onClearProfile: () => void;
   onVectorOp: (op: 'buffer' | 'simplify' | 'merge' | 'dissolve' | 'clip') => void;
   onToggleOffline: () => void;
+  onCollapse: () => void;
 }
 
 type InspectorTab = 'style' | 'feature' | 'terrain' | 'cache';
 
 export const InspectorPanel: React.FC<InspectorPanelProps> = ({
+  width,
   activeLayer,
   selectedFeature,
   bookmarks,
@@ -53,6 +57,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
   onClearProfile,
   onVectorOp,
   onToggleOffline,
+  onCollapse,
 }) => {
   const [tab, setTab] = useState<InspectorTab>('style');
   const [cacheTick, setCacheTick] = useState(0);
@@ -150,7 +155,25 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
   };
 
   return (
-    <aside className="w-[288px] shrink-0 flex flex-col bg-white dark:bg-[#131922] border-l border-slate-300 dark:border-slate-800 select-none overflow-hidden">
+    <aside
+      style={{ width }}
+      className="shrink-0 flex flex-col bg-white dark:bg-[#131922] select-none overflow-hidden"
+    >
+      {/* Header with Collapse button */}
+      <div className="px-3 py-1.5 flex items-center justify-between border-b border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-[#161d28]">
+        <span className="text-xs font-semibold text-slate-800 dark:text-slate-100 truncate">
+          Inspector &amp; Analysis
+        </span>
+        <button
+          type="button"
+          onClick={onCollapse}
+          title="Collapse Inspector Panel"
+          className="p-1 rounded text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white hover:bg-slate-200 dark:hover:bg-slate-800 shrink-0"
+        >
+          <PanelRightClose className="w-3.5 h-3.5" />
+        </button>
+      </div>
+
       {/* Contextual Tabs */}
       <div className="grid grid-cols-4 border-b border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-[#161d28]">
         {(

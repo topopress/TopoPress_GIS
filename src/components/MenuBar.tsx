@@ -31,32 +31,57 @@ export const MenuBar: React.FC<MenuBarProps> = ({
   menus,
 }) => {
   const [openMenuId, setOpenMenuId] = useState<string | null>(null);
+  const [dropdownPos, setDropdownPos] = useState<{ left: number; top: number } | null>(null);
   const barRef = useRef<HTMLDivElement>(null);
+  const dropdownRef = useRef<HTMLDivElement>(null);
+  const btnRefs = useRef<Record<string, HTMLButtonElement | null>>({});
+
+  const openMenuAt = (menuId: string) => {
+    const btn = btnRefs.current[menuId];
+    if (btn) {
+      const rect = btn.getBoundingClientRect();
+      const maxLeft = Math.max(8, window.innerWidth - 260);
+      setDropdownPos({
+        left: Math.min(rect.left, maxLeft),
+        top: rect.bottom + 2,
+      });
+    }
+    setOpenMenuId(menuId);
+  };
 
   useEffect(() => {
-    const onDocClick = (e: MouseEvent) => {
-      if (barRef.current && !barRef.current.contains(e.target as Node)) {
+    const onDocMouseDown = (e: MouseEvent) => {
+      const target = e.target as Node;
+      const inBar = barRef.current?.contains(target) ?? false;
+      const inDrop = dropdownRef.current?.contains(target) ?? false;
+      if (!inBar && !inDrop) {
         setOpenMenuId(null);
       }
     };
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') setOpenMenuId(null);
     };
-    document.addEventListener('mousedown', onDocClick);
+    const onResize = () => setOpenMenuId(null);
+
+    document.addEventListener('mousedown', onDocMouseDown);
     document.addEventListener('keydown', onKey);
+    window.addEventListener('resize', onResize);
     return () => {
-      document.removeEventListener('mousedown', onDocClick);
+      document.removeEventListener('mousedown', onDocMouseDown);
       document.removeEventListener('keydown', onKey);
+      window.removeEventListener('resize', onResize);
     };
   }, []);
+
+  const activeMenu = menus.find((m) => m.id === openMenuId) ?? null;
 
   return (
     <header
       ref={barRef}
-      className="h-9 flex items-center justify-between px-3 bg-slate-100 dark:bg-[#10151d] border-b border-slate-300 dark:border-slate-800 select-none shrink-0 z-30"
+      className="relative h-9 flex items-center justify-between px-3 bg-slate-100 dark:bg-[#10151d] border-b border-slate-300 dark:border-slate-800 select-none shrink-0 z-40 overflow-visible"
     >
       {/* Left: Brand mark + Windows-style menu strip */}
-      <div className="flex items-center gap-1 min-w-0">
+      <div className="flex items-center gap-1 min-w-0 overflow-visible">
         <div className="flex items-center gap-2 pr-3 mr-1 border-r border-slate-300 dark:border-slate-800 shrink-0">
           <svg
             viewBox="0 0 20 20"
@@ -73,16 +98,26 @@ export const MenuBar: React.FC<MenuBarProps> = ({
           </span>
         </div>
 
-        <nav className="flex items-center overflow-x-auto no-scrollbar">
+        <nav className="flex items-center flex-nowrap overflow-visible">
           {menus.map((menu) => {
             const isOpen = openMenuId === menu.id;
             return (
               <div key={menu.id} className="relative">
                 <button
+                  ref={(el) => {
+                    btnRefs.current[menu.id] = el;
+                  }}
                   type="button"
-                  onClick={() => setOpenMenuId(isOpen ? null : menu.id)}
+                  aria-haspopup="menu"
+                  aria-expanded={isOpen}
+                  onClick={() => {
+                    if (isOpen) setOpenMenuId(null);
+                    else openMenuAt(menu.id);
+                  }}
                   onMouseEnter={() => {
-                    if (openMenuId !== null) setOpenMenuId(menu.id);
+                    if (openMenuId !== null && openMenuId !== menu.id) {
+                      openMenuAt(menu.id);
+                    }
                   }}
                   className={`px-2 py-1 text-xs font-medium rounded whitespace-nowrap transition-colors ${
                     isOpen
@@ -92,51 +127,58 @@ export const MenuBar: React.FC<MenuBarProps> = ({
                 >
                   {menu.label}
                 </button>
-
-                {isOpen && (
-                  <div className="absolute left-0 top-full mt-0.5 min-w-[235px] py-1 rounded-md bg-white dark:bg-[#171e29] border border-slate-300 dark:border-slate-700 shadow-xl z-50">
-                    {menu.items.map((item) =>
-                      item.divider ? (
-                        <div
-                          key={item.id}
-                          className="my-1 border-t border-slate-200 dark:border-slate-800"
-                        />
-                      ) : (
-                        <button
-                          key={item.id}
-                          type="button"
-                          disabled={item.disabled}
-                          onClick={() => {
-                            setOpenMenuId(null);
-                            item.onClick?.();
-                          }}
-                          className={`w-full flex items-center justify-between gap-4 px-3 py-1.5 text-left text-xs transition-colors ${
-                            item.disabled
-                              ? 'text-slate-400 dark:text-slate-600 cursor-not-allowed'
-                              : 'text-slate-800 dark:text-slate-200 hover:bg-emerald-600 hover:text-white'
-                          }`}
-                        >
-                          <span className="flex items-center gap-2 whitespace-nowrap">
-                            <span className="w-3 text-[11px] font-mono">
-                              {item.checked ? '✓' : ''}
-                            </span>
-                            {item.label}
-                          </span>
-                          {item.shortcut && (
-                            <span className="text-[10.5px] font-mono opacity-70 whitespace-nowrap">
-                              {item.shortcut}
-                            </span>
-                          )}
-                        </button>
-                      )
-                    )}
-                  </div>
-                )}
               </div>
             );
           })}
         </nav>
       </div>
+
+      {/* Fixed-position dropdown portal so menus are never clipped by any overflow container */}
+      {activeMenu && dropdownPos && (
+        <div
+          ref={dropdownRef}
+          role="menu"
+          style={{ left: dropdownPos.left, top: dropdownPos.top }}
+          className="fixed min-w-[245px] py-1 rounded-md bg-white dark:bg-[#171e29] border border-slate-300 dark:border-slate-700 shadow-2xl z-[100]"
+        >
+          {activeMenu.items.map((item) =>
+            item.divider ? (
+              <div
+                key={item.id}
+                className="my-1 border-t border-slate-200 dark:border-slate-800"
+              />
+            ) : (
+              <button
+                key={item.id}
+                type="button"
+                role="menuitem"
+                disabled={item.disabled}
+                onClick={() => {
+                  setOpenMenuId(null);
+                  item.onClick?.();
+                }}
+                className={`w-full flex items-center justify-between gap-4 px-3 py-1.5 text-left text-xs transition-colors ${
+                  item.disabled
+                    ? 'text-slate-400 dark:text-slate-600 cursor-not-allowed'
+                    : 'text-slate-800 dark:text-slate-200 hover:bg-emerald-600 hover:text-white'
+                }`}
+              >
+                <span className="flex items-center gap-2 whitespace-nowrap">
+                  <span className="w-3 text-[11px] font-mono">
+                    {item.checked ? '✓' : ''}
+                  </span>
+                  {item.label}
+                </span>
+                {item.shortcut && (
+                  <span className="text-[10.5px] font-mono opacity-70 whitespace-nowrap">
+                    {item.shortcut}
+                  </span>
+                )}
+              </button>
+            )
+          )}
+        </div>
+      )}
 
       {/* Right: Current project title + Theme toggle */}
       <div className="flex items-center gap-3 shrink-0 pl-2">
