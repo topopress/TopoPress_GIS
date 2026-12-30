@@ -19,6 +19,7 @@ import {
 } from '../gis/mapRenderer';
 import { formatArea, formatDistance, polygonAreaSqM, polylineLengthM } from '../gis/geoprocessing';
 import { sampleSyntheticElevationM } from '../gis/elevation';
+import { sampleElevationGridAt } from '../gis/demCompare';
 
 interface MapCanvas2DProps {
   layers: GISLayer[];
@@ -93,6 +94,7 @@ export const MapCanvas2D: React.FC<MapCanvas2DProps> = ({
   const [cursorLonLat, setCursorLonLat] = useState<LonLat | null>(null);
   const [snapTarget, setSnapTarget] = useState<LonLat | null>(null);
   const [dragBox, setDragBox] = useState<[LonLat, LonLat] | null>(null);
+  const [isMiddlePanning, setIsMiddlePanning] = useState(false);
 
   const panStartRef = useRef<{ x: number; y: number; startCenter: LonLat } | null>(null);
   const vertexDragRef = useRef<{ layerId: string; featureId: string; vertexIdx: number } | null>(null);
@@ -176,18 +178,29 @@ export const MapCanvas2D: React.FC<MapCanvas2DProps> = ({
               if (d <= 9) return { layer: l, feature: f };
             }
           } else if (f.geometry.type === 'Polygon') {
-            const ring = (f.geometry.coordinates as LonLat[][])[0] ?? [];
-            const screenRing = ring.map((p) => lonLatToScreen(p, vp));
-            // Ray-casting point-in-polygon
-            let inside = false;
-            for (let i = 0, j = screenRing.length - 1; i < screenRing.length; j = i++) {
-              const [xi, yi] = screenRing[i];
-              const [xj, yj] = screenRing[j];
-              const intersect =
-                yi > sy !== yj > sy && sx < ((xj - xi) * (sy - yi)) / (yj - yi + 1e-9) + xi;
-              if (intersect) inside = !inside;
+            const rings = f.geometry.coordinates as LonLat[][];
+            const pointInRing = (ring: LonLat[]): boolean => {
+              const screenRing = ring.map((p) => lonLatToScreen(p, vp));
+              let inside = false;
+              for (let i = 0, j = screenRing.length - 1; i < screenRing.length; j = i++) {
+                const [xi, yi] = screenRing[i];
+                const [xj, yj] = screenRing[j];
+                const intersect =
+                  yi > sy !== yj > sy && sx < ((xj - xi) * (sy - yi)) / (yj - yi + 1e-9) + xi;
+                if (intersect) inside = !inside;
+              }
+              return inside;
+            };
+            if (rings.length > 0 && pointInRing(rings[0])) {
+              let inHole = false;
+              for (let h = 1; h < rings.length; h++) {
+                if (pointInRing(rings[h])) {
+                  inHole = true;
+                  break;
+                }
+              }
+              if (!inHole) return { layer: l, feature: f };
             }
-            if (inside) return { layer: l, feature: f };
           }
         }
       }
@@ -475,6 +488,13 @@ export const MapCanvas2D: React.FC<MapCanvas2DProps> = ({
   };
 
   const handleMouseDown = (e: React.MouseEvent) => {
+    // Middle mouse button always pans regardless of active tool
+    if (e.button === 1) {
+      e.preventDefault();
+      panStartRef.current = { x: e.clientX, y: e.clientY, startCenter: center };
+      setIsMiddlePanning(true);
+      return;
+    }
     if (e.button !== 0) return;
     const { sx, sy, lonLat } = getLocalCoords(e);
     const { coord } = findSnapCoordinate(sx, sy, lonLat);
@@ -534,7 +554,19 @@ export const MapCanvas2D: React.FC<MapCanvas2DProps> = ({
         layers.find((l) => l.id === activeLayerId && l.kind === 'vector' && l.geometryType === 'Point') ??
         layers.find((l) => l.kind === 'vector' && l.geometryType === 'Point');
       const count = (targetLayer?.features?.length ?? 0) + 1;
-      const elev = Number(sampleSyntheticElevationM(coord[0], coord[1]).toFixed(1));
+      let sampledElev = Number.NaN;
+      for (const l of layers) {
+        if (l.visible && l.elevationGrid) {
+          const v = sampleElevationGridAt(l.elevationGrid, coord[0], coord[1], 'bilinear');
+          if (Number.isFinite(v)) {
+            sampledElev = v;
+            break;
+          }
+        }
+      }
+      const elev = Number(
+        (Number.isFinite(sampledElev) ? sampledElev : sampleSyntheticElevationM(coord[0], coord[1])).toFixed(2)
+      );
       onAddFeature(targetLayer?.id ?? '', {
         id: `pt-${Date.now()}`,
         geometry: { type: 'Point', coordinates: coord },
@@ -572,7 +604,20 @@ export const MapCanvas2D: React.FC<MapCanvas2DProps> = ({
     const { coord, snapped } = findSnapCoordinate(sx, sy, lonLat);
     setCursorLonLat(coord);
     setSnapTarget(snapped);
-    onCursorMove(coord, sampleSyntheticElevationM(coord[0], coord[1]));
+    let cursorElev = Number.NaN;
+    for (const l of layers) {
+      if (l.visible && l.elevationGrid) {
+        const v = sampleElevationGridAt(l.elevationGrid, coord[0], coord[1], 'bilinear');
+        if (Number.isFinite(v)) {
+          cursorElev = v;
+          break;
+        }
+      }
+    }
+    onCursorMove(
+      coord,
+      Number.isFinite(cursorElev) ? cursorElev : sampleSyntheticElevationM(coord[0], coord[1])
+    );
 
     if (panStartRef.current) {
       const dx = e.clientX - panStartRef.current.x;
@@ -596,6 +641,7 @@ export const MapCanvas2D: React.FC<MapCanvas2DProps> = ({
 
   const handleMouseUp = () => {
     panStartRef.current = null;
+    setIsMiddlePanning(false);
     vertexDragRef.current = null;
     if (dragBox) {
       const bbox: BBox = {
@@ -664,8 +710,9 @@ export const MapCanvas2D: React.FC<MapCanvas2DProps> = ({
     onCenterZoomChange(nextCenter, nextZoom);
   };
 
-  const cursorClass =
-    activeTool === 'pan'
+  const cursorClass = isMiddlePanning
+    ? 'cursor-grabbing'
+    : activeTool === 'pan'
       ? 'cursor-grab active:cursor-grabbing'
       : activeTool === 'select' || activeTool === 'identify'
         ? 'cursor-pointer'
@@ -682,7 +729,7 @@ export const MapCanvas2D: React.FC<MapCanvas2DProps> = ({
     'split-line': 'Split Line — Click any LineString to split it into two segments',
     'measure-distance': 'Measure Distance — Click waypoints to measure, double-click to clear',
     'measure-area': 'Measure Area — Click polygon corners, double-click to clear',
-    'elevation-profile': 'Elevation Profile / LOS — Click start point then end point to sample 3DEP terrain',
+    'elevation-profile': 'Terrain Profile — Click start point then end point to sample USGS 1m 3DEP elevation',
     'contour-bbox': '3DEP Contour Box — Drag a rectangle on the map to define contour extraction bounds',
   };
 
@@ -705,6 +752,9 @@ export const MapCanvas2D: React.FC<MapCanvas2DProps> = ({
         onMouseMove={handleMouseMove}
         onMouseUp={handleMouseUp}
         onMouseLeave={handleMouseUp}
+        onAuxClick={(e) => {
+          if (e.button === 1) e.preventDefault();
+        }}
         onDoubleClick={handleDoubleClick}
         onWheel={handleWheel}
       />

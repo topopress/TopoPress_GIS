@@ -74,6 +74,25 @@ export interface RasterShaderConfig {
   contourOverlay: boolean;
 }
 
+export interface ElevationGridData {
+  cols: number;
+  rows: number;
+  /** Geographic WGS84 extent for placement on the 2D/3D map */
+  bbox: BBox;
+  /** Optional native projected extent (e.g. UTM or State Plane meters/feet) for exact native comparison/export */
+  nativeBounds?: { minX: number; minY: number; maxX: number; maxY: number };
+  nativeCrs?: string;
+  /** Row-major (row 0 = north/top, col 0 = west/left) elevations in METERS; NaN = NoData */
+  values: Float32Array;
+  minM: number;
+  maxM: number;
+  noDataValue?: number;
+  source: string;
+  originalVerticalUnit?: 'm' | 'ft';
+  /** True when bounds came directly from georeferenced file/CRS metadata */
+  georeferenced?: boolean;
+}
+
 export type LayerKind = 'vector' | 'raster' | 'xyz' | 'wms' | 'wmts';
 
 export interface GISLayer {
@@ -93,6 +112,7 @@ export interface GISLayer {
   features?: GeoFeature[];
   symbology?: VectorSymbology;
   rasterShader?: RasterShaderConfig;
+  elevationGrid?: ElevationGridData;
   bounds?: BBox;
   metadata?: Record<string, string>;
   locked?: boolean;
@@ -171,6 +191,16 @@ export interface AppSettings {
   shortcuts: KeyboardShortcut[];
 }
 
+export interface CropPolygonMask {
+  id: string;
+  label: string;
+  /** Array of polygons; each polygon is [outerRing, ...holeRings] in WGS84 [lon, lat] */
+  polygons: LonLat[][][];
+  bbox: BBox;
+  layerId?: string;
+  featureId?: string;
+}
+
 export interface ContourRequest {
   bbox: BBox;
   intervalValue: number;
@@ -181,6 +211,7 @@ export interface ContourRequest {
   layerName: string;
   minorColor: string;
   indexColor: string;
+  cropPolygon?: CropPolygonMask | null;
 }
 
 export interface ProfileSample {
@@ -188,8 +219,6 @@ export interface ProfileSample {
   lon: number;
   lat: number;
   elevationM: number;
-  losHeightM?: number;
-  visibleFromStart?: boolean;
 }
 
 export interface ProfilePoint {

@@ -1,52 +1,446 @@
-import React, { useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import JSZip from 'jszip';
 import { jsPDF } from 'jspdf';
-import { Compass, Download, Globe, Package, X } from 'lucide-react';
-import type { BBox, GISLayer, LonLat, WebProjectManifest } from '../gis/types';
+import { AlertTriangle, Compass, Download, Globe, Link2, Package, Pentagon, Unlink2, X } from 'lucide-react';
+import type {
+  BBox,
+  CropPolygonMask,
+  GISLayer,
+  LonLat,
+  UnitsSystem,
+  WebProjectManifest,
+} from '../gis/types';
 import {
   buildWebProjectManifest,
   exportASCIIGridText,
   exportKMZBlob,
-  exportMBTilesBundle,
   generateWorldFileText,
   layerToGeoJSON,
   SUPPORTED_FORMATS,
   triggerBrowserDownload,
 } from '../gis/formats';
+import {
+  estimateMBTilesPyramid,
+  exportSingleMBTilesBlob,
+  MAX_MBTILES_TILES,
+  type MBTilesTileFormat,
+} from '../gis/mbtiles';
+import { lonLatToTilePixel, metersPerPixel, tilePixelToLonLat } from '../gis/crs';
+import { getViewportBBox, lonLatToScreen, renderMapScene } from '../gis/mapRenderer';
+import { haversineDistanceM } from '../gis/geoprocessing';
+import { extractCropMaskOptions } from '../gis/polygonCrop';
+
+const FT_PER_M = 3.280839895;
+const MAX_IMAGE_DIM = 8192;
+const MAX_IMAGE_PIXELS = 33_554_432; // ~33 MP safe browser canvas ceiling
+const MAX_DEM_DIM = 512;
+
+export type ExportFormatId =
+  | 'kmz'
+  | 'mbtiles'
+  | 'geotiff'
+  | 'jpg-jgw'
+  | 'geojson'
+  | 'ascii-dem'
+  | 'pdf';
+type ResolutionMode = 'pixel-size' | 'dimensions';
 
 interface ExportDialogModalProps {
   projectName: string;
   layers: GISLayer[];
+  selectedFeatureIds: Set<string>;
   center: LonLat;
   zoom: number;
   bbox: BBox;
   crs: string;
+  units: UnitsSystem;
+  isDarkTheme: boolean;
+  offlineMode: boolean;
   canvasExportRef: React.MutableRefObject<HTMLCanvasElement | null>;
   initialTab?: 'formats' | 'web';
+  initialFormat?: ExportFormatId;
+  initialCropMaskId?: string | null;
+  onRequestDrawCropPolygon: (currentFormat: ExportFormatId) => void;
   onPreviewInWebViewer: (manifest: WebProjectManifest) => void;
   onClose: () => void;
+}
+
+function formatSmartNumber(v: number): string {
+  if (!Number.isFinite(v)) return '0';
+  if (v >= 100) return Math.round(v).toLocaleString();
+  if (v >= 10) return v.toFixed(1);
+  return v.toFixed(2);
+}
+
+function formatInputStep(v: number): string {
+  if (!Number.isFinite(v) || v <= 0) return '1';
+  if (v >= 100) return String(Math.round(v));
+  if (v >= 10) return Number(v.toFixed(1)).toString();
+  return Number(v.toFixed(2)).toString();
 }
 
 export const ExportDialogModal: React.FC<ExportDialogModalProps> = ({
   projectName,
   layers,
+  selectedFeatureIds,
   center,
   zoom,
   bbox,
   crs,
+  units,
+  isDarkTheme,
+  offlineMode,
   canvasExportRef,
   initialTab = 'formats',
+  initialFormat = 'jpg-jgw',
+  initialCropMaskId,
+  onRequestDrawCropPolygon,
   onPreviewInWebViewer,
   onClose,
 }) => {
   const [tab, setTab] = useState<'formats' | 'web'>(initialTab);
-  const [format, setFormat] = useState<'kmz' | 'mbtiles' | 'geotiff' | 'jpg-jgw' | 'geojson' | 'ascii-dem' | 'pdf'>('jpg-jgw');
-  const [resolutionScale, setResolutionScale] = useState<number>(2);
+  const [format, setFormat] = useState<ExportFormatId>(initialFormat);
+  const [resMode, setResMode] = useState<ResolutionMode>('pixel-size');
+  const [lockSquare, setLockSquare] = useState<boolean>(true);
+  const [transparentOutsideCrop, setTransparentOutsideCrop] = useState<boolean>(true);
   const [status, setStatus] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
+  // Polygon crop boundary options (selected polygons, polygon layers, individual features)
+  const cropMaskOptions = useMemo<CropPolygonMask[]>(
+    () => extractCropMaskOptions(layers, selectedFeatureIds),
+    [layers, selectedFeatureIds]
+  );
+
+  const [selectedCropId, setSelectedCropId] = useState<string>(() => {
+    if (initialCropMaskId && cropMaskOptions.some((o) => o.id === initialCropMaskId)) {
+      return initialCropMaskId;
+    }
+    return '';
+  });
+
+  useEffect(() => {
+    if (initialCropMaskId && cropMaskOptions.some((o) => o.id === initialCropMaskId)) {
+      setSelectedCropId(initialCropMaskId);
+    }
+  }, [initialCropMaskId, cropMaskOptions]);
+
+  const activeCropMask = useMemo<CropPolygonMask | null>(
+    () => cropMaskOptions.find((o) => o.id === selectedCropId) ?? null,
+    [cropMaskOptions, selectedCropId]
+  );
+
+  // MBTiles single-file SQLite pyramid settings
+  const defaultBaseZoom = Math.max(2, Math.min(18, Math.round(zoom)));
+  const [mbtilesMinZoom, setMbtilesMinZoom] = useState<number>(() => Math.max(2, defaultBaseZoom - 1));
+  const [mbtilesMaxZoom, setMbtilesMaxZoom] = useState<number>(() => defaultBaseZoom);
+  const [mbtilesTileFormat, setMbtilesTileFormat] = useState<MBTilesTileFormat>('png');
+  const [mbtilesProgress, setMbtilesProgress] = useState<{
+    done: number;
+    total: number;
+    z: number;
+  } | null>(null);
+
+  const unitLabel = units === 'imperial' ? 'ft' : 'm';
+  const unitFactor = units === 'imperial' ? FT_PER_M : 1;
+
+  const isRasterFormat = format === 'jpg-jgw' || format === 'geotiff' || format === 'ascii-dem';
+  const isCropCapableFormat = isRasterFormat || format === 'mbtiles';
+  const isDemFormat = format === 'ascii-dem';
+  const effectiveCropMask = isCropCapableFormat ? activeCropMask : null;
+
+  // Exact geographic extent matching either the active crop polygon or the live 2D canvas viewport
+  const { exportBBox, viewCssW, viewCssH, extentWUnits, extentHUnits, screenPxSize } = useMemo(() => {
+    const canvas = canvasExportRef.current;
+    const cssW = Math.max(100, canvas?.clientWidth || canvas?.width || 1100);
+    const cssH = Math.max(100, canvas?.clientHeight || canvas?.height || 680);
+    const viewportBBox = canvas
+      ? getViewportBBox({ center, zoom, width: cssW, height: cssH })
+      : bbox;
+    const exactBBox = effectiveCropMask ? effectiveCropMask.bbox : viewportBBox;
+    const midLon = (exactBBox.minLon + exactBBox.maxLon) / 2;
+    const midLat = (exactBBox.minLat + exactBBox.maxLat) / 2;
+    const widthM = Math.max(1, haversineDistanceM([exactBBox.minLon, midLat], [exactBBox.maxLon, midLat]));
+    const heightM = Math.max(1, haversineDistanceM([midLon, exactBBox.minLat], [midLon, exactBBox.maxLat]));
+    const extW = widthM * unitFactor;
+    const extH = heightM * unitFactor;
+    // Reference screen pixel size at current map zoom so presets stay intuitive when cropped
+    const pxSize = Math.max(0.05, metersPerPixel(midLat, zoom) * unitFactor);
+    return {
+      exportBBox: exactBBox,
+      viewCssW: cssW,
+      viewCssH: cssH,
+      extentWUnits: extW,
+      extentHUnits: extH,
+      screenPxSize: pxSize,
+    };
+  }, [canvasExportRef, center, zoom, bbox, unitFactor, effectiveCropMask]);
+
+  // Custom Ground Pixel Size inputs (in project units: ft or m)
+  const [pixelSizeXInput, setPixelSizeXInput] = useState<string>(() => formatInputStep(screenPxSize));
+  const [pixelSizeYInput, setPixelSizeYInput] = useState<string>(() => formatInputStep(screenPxSize));
+
+  // Custom Pixel Dimensions inputs (W x H px)
+  const [dimWInput, setDimWInput] = useState<string>(() => String(Math.round(viewCssW)));
+  const [dimHInput, setDimHInput] = useState<string>(() => String(Math.round(viewCssH)));
+
+  // Re-sync sensible defaults when switching project unit system
+  useEffect(() => {
+    const def = formatInputStep(screenPxSize);
+    setPixelSizeXInput(def);
+    setPixelSizeYInput(def);
+  }, [units, screenPxSize]);
+
+  const mbtilesEstimate = useMemo(
+    () => estimateMBTilesPyramid(exportBBox, mbtilesMinZoom, mbtilesMaxZoom),
+    [exportBBox, mbtilesMinZoom, mbtilesMaxZoom]
+  );
+
+  const mbtilesMaxZoomPixelSize = useMemo(
+    () => metersPerPixel((exportBBox.minLat + exportBBox.maxLat) / 2, mbtilesMaxZoom) * unitFactor,
+    [exportBBox, mbtilesMaxZoom, unitFactor]
+  );
+
+  // Compute exact requested & safe clamped output pixel dimensions + effective ground pixel size
+  const resolutionPlan = useMemo(() => {
+    const maxDim = isDemFormat ? MAX_DEM_DIM : MAX_IMAGE_DIM;
+    const maxPixels = isDemFormat ? MAX_DEM_DIM * MAX_DEM_DIM : MAX_IMAGE_PIXELS;
+
+    let reqW = viewCssW;
+    let reqH = viewCssH;
+
+    if (resMode === 'pixel-size') {
+      const pxX = Math.max(0.01, Number(pixelSizeXInput) || screenPxSize);
+      const pxY = Math.max(0.01, Number(lockSquare ? pixelSizeXInput : pixelSizeYInput) || pxX);
+      reqW = Math.max(2, Math.round(extentWUnits / pxX));
+      reqH = Math.max(2, Math.round(extentHUnits / pxY));
+    } else {
+      reqW = Math.max(2, Math.round(Number(dimWInput) || viewCssW));
+      reqH = Math.max(2, Math.round(Number(dimHInput) || viewCssH));
+    }
+
+    let outW = reqW;
+    let outH = reqH;
+    let clamped = false;
+
+    if (outW > maxDim || outH > maxDim) {
+      const s = maxDim / Math.max(outW, outH);
+      outW = Math.max(2, Math.round(outW * s));
+      outH = Math.max(2, Math.round(outH * s));
+      clamped = true;
+    }
+    if (outW * outH > maxPixels) {
+      const s = Math.sqrt(maxPixels / (outW * outH));
+      outW = Math.max(2, Math.round(outW * s));
+      outH = Math.max(2, Math.round(outH * s));
+      clamped = true;
+    }
+
+    const effPxX = extentWUnits / outW;
+    const effPxY = extentHUnits / outH;
+
+    return {
+      reqW,
+      reqH,
+      outW,
+      outH,
+      clamped,
+      maxDim,
+      effPxX,
+      effPxY,
+      effMetersX: effPxX / unitFactor,
+      effMetersY: effPxY / unitFactor,
+    };
+  }, [
+    isDemFormat,
+    resMode,
+    pixelSizeXInput,
+    pixelSizeYInput,
+    lockSquare,
+    dimWInput,
+    dimHInput,
+    extentWUnits,
+    extentHUnits,
+    viewCssW,
+    viewCssH,
+    screenPxSize,
+    unitFactor,
+  ]);
+
+  const handlePixelSizeXChange = (val: string) => {
+    setPixelSizeXInput(val);
+    if (lockSquare) setPixelSizeYInput(val);
+  };
+
+  const handlePixelSizeYChange = (val: string) => {
+    setPixelSizeYInput(val);
+    if (lockSquare) setPixelSizeXInput(val);
+  };
+
+  const handleDimWChange = (val: string) => {
+    setDimWInput(val);
+    if (lockSquare) {
+      const n = Number(val);
+      if (Number.isFinite(n) && n > 0) {
+        setDimHInput(String(Math.max(2, Math.round(n * (extentHUnits / extentWUnits)))));
+      }
+    }
+  };
+
+  const handleDimHChange = (val: string) => {
+    setDimHInput(val);
+    if (lockSquare) {
+      const n = Number(val);
+      if (Number.isFinite(n) && n > 0) {
+        setDimWInput(String(Math.max(2, Math.round(n * (extentWUnits / extentHUnits)))));
+      }
+    }
+  };
+
+  const applyPixelSizePreset = (sizeInUnits: number) => {
+    setResMode('pixel-size');
+    const txt = formatInputStep(sizeInUnits);
+    setPixelSizeXInput(txt);
+    setPixelSizeYInput(txt);
+  };
+
+  const applyDimPreset = (targetW: number) => {
+    setResMode('dimensions');
+    setDimWInput(String(targetW));
+    setDimHInput(String(Math.max(2, Math.round(targetW * (extentHUnits / extentWUnits)))));
+  };
+
+  const pixelPresets = units === 'imperial' ? [1, 2, 5, 10, 25, 50] : [0.5, 1, 2, 5, 10, 25];
+
   const safeSlug = projectName.toLowerCase().replace(/[^a-z0-9]+/g, '-') || 'topopress-project';
-  const manifest = buildWebProjectManifest(projectName, crs, center, zoom, bbox, layers);
+  const manifest = buildWebProjectManifest(projectName, crs, center, zoom, exportBBox, layers);
+
+  /**
+   * Render the active map layers onto an offscreen canvas at the exact requested custom pixel dimensions,
+   * aligned strictly to exportBBox (and optionally clipped cleanly to the active crop polygon boundary).
+   */
+  const renderCustomResolutionRaster = async (
+    outW: number,
+    outH: number,
+    cropMask: CropPolygonMask | null,
+    useTransparentOutside: boolean
+  ): Promise<HTMLCanvasElement> => {
+    // Compute exact Web Mercator zoom & center covering exportBBox edge-to-edge
+    const nw0 = lonLatToTilePixel(exportBBox.minLon, exportBBox.maxLat, 0);
+    const se0 = lonLatToTilePixel(exportBBox.maxLon, exportBBox.minLat, 0);
+    const mercSpanX = Math.max(1e-9, se0.x - nw0.x);
+    const mercSpanY = Math.max(1e-9, se0.y - nw0.y);
+    const mercAspect = mercSpanY / mercSpanX;
+
+    const renderW = Math.min(MAX_IMAGE_DIM, outW);
+    const clampedIsoH = Math.max(2, Math.min(MAX_IMAGE_DIM, Math.round(renderW * mercAspect)));
+    const exportZoom = Math.max(2, Math.min(21, Math.log2(renderW / mercSpanX)));
+    const exportCenter = tilePixelToLonLat((nw0.x + se0.x) / 2, (nw0.y + se0.y) / 2, 0);
+    const renderVp = { center: exportCenter, zoom: exportZoom, width: renderW, height: clampedIsoH };
+
+    const renderCanvas = document.createElement('canvas');
+    renderCanvas.width = renderW;
+    renderCanvas.height = clampedIsoH;
+    const rCtx = renderCanvas.getContext('2d');
+
+    if (rCtx) {
+      // Kick off tile requests for the target export resolution & wait briefly for tiles to load
+      await new Promise<void>((resolve) => {
+        let settled = false;
+        let idleTimer: number | null = null;
+        const finish = () => {
+          if (settled) return;
+          settled = true;
+          if (idleTimer !== null) window.clearTimeout(idleTimer);
+          resolve();
+        };
+        const bumpIdle = () => {
+          if (idleTimer !== null) window.clearTimeout(idleTimer);
+          idleTimer = window.setTimeout(finish, 350);
+        };
+
+        renderMapScene(rCtx, {
+          layers,
+          vp: renderVp,
+          crs,
+          units,
+          isDarkTheme,
+          offlineMode,
+          showGraticule: false,
+          showScaleBar: false,
+          showNorthArrow: false,
+          onTileLoaded: bumpIdle,
+        });
+
+        // Settle quickly if all tiles are already cached, cap total wait at 2.4s
+        idleTimer = window.setTimeout(finish, 400);
+        window.setTimeout(finish, 2400);
+      });
+
+      // Final crisp render pass with loaded tiles + sharp vectors (clipped cleanly if crop polygon is active)
+      rCtx.clearRect(0, 0, renderW, clampedIsoH);
+      if (cropMask) {
+        if (!useTransparentOutside) {
+          rCtx.fillStyle = '#ffffff';
+          rCtx.fillRect(0, 0, renderW, clampedIsoH);
+        }
+        rCtx.save();
+        rCtx.beginPath();
+        for (const poly of cropMask.polygons) {
+          for (const ring of poly) {
+            if (ring.length < 3) continue;
+            ring.forEach((pt, idx) => {
+              const [sx, sy] = lonLatToScreen(pt, renderVp);
+              if (idx === 0) rCtx.moveTo(sx, sy);
+              else rCtx.lineTo(sx, sy);
+            });
+            rCtx.closePath();
+          }
+        }
+        rCtx.clip('evenodd');
+        renderMapScene(rCtx, {
+          layers,
+          vp: renderVp,
+          crs,
+          units,
+          isDarkTheme,
+          offlineMode,
+          showGraticule: false,
+          showScaleBar: false,
+          showNorthArrow: false,
+        });
+        rCtx.restore();
+      } else {
+        renderMapScene(rCtx, {
+          layers,
+          vp: renderVp,
+          crs,
+          units,
+          isDarkTheme,
+          offlineMode,
+          showGraticule: false,
+          showScaleBar: false,
+          showNorthArrow: false,
+        });
+      }
+    }
+
+    if (renderW === outW && clampedIsoH === outH) {
+      return renderCanvas;
+    }
+
+    // Resample cleanly to exact target dimensions (handles non-square X != Y pixel sizes)
+    const finalCanvas = document.createElement('canvas');
+    finalCanvas.width = outW;
+    finalCanvas.height = outH;
+    const fCtx = finalCanvas.getContext('2d');
+    if (fCtx) {
+      fCtx.imageSmoothingEnabled = true;
+      fCtx.imageSmoothingQuality = 'high';
+      fCtx.drawImage(renderCanvas, 0, 0, outW, outH);
+    }
+    return finalCanvas;
+  };
 
   const handleExportFormat = async () => {
     setBusy(true);
@@ -79,16 +473,26 @@ export const ExportDialogModal: React.FC<ExportDialogModalProps> = ({
         triggerBrowserDownload(blob, `${safeSlug}.kmz`);
         setStatus(`Packaged compressed Google Earth archive ${safeSlug}.kmz`);
       } else if (format === 'jpg-jgw' || format === 'geotiff') {
+        const { outW, outH, effPxX, effPxY, effMetersX, effMetersY } = resolutionPlan;
+        const usePngAlpha = Boolean(effectiveCropMask && transparentOutsideCrop);
+        const rendered = await renderCustomResolutionRaster(
+          outW,
+          outH,
+          effectiveCropMask,
+          usePngAlpha
+        );
         const zip = new JSZip();
-        const w = (canvas?.width ?? 1200) * resolutionScale;
-        const h = (canvas?.height ?? 800) * resolutionScale;
-        const worldText = generateWorldFileText(w, h, bbox);
-        const dataUrl = canvas?.toDataURL('image/jpeg', 0.94) ?? '';
+        const worldText = generateWorldFileText(outW, outH, exportBBox);
+        const imgExt = usePngAlpha ? 'png' : 'jpg';
+        const worldExt = usePngAlpha ? 'pgw' : 'jgw';
+        const dataUrl = usePngAlpha
+          ? rendered.toDataURL('image/png')
+          : rendered.toDataURL('image/jpeg', 0.94);
         const b64 = dataUrl.split(',')[1];
         if (b64) {
-          zip.file(`${safeSlug}.jpg`, b64, { base64: true });
+          zip.file(`${safeSlug}.${imgExt}`, b64, { base64: true });
         }
-        zip.file(`${safeSlug}.jgw`, worldText);
+        zip.file(`${safeSlug}.${worldExt}`, worldText);
         zip.file(
           `${safeSlug}.prj`,
           `GEOGCS["WGS 84",DATUM["WGS_1984",SPHEROID["WGS 84",6378137,298.257223563]],PRIMEM["Greenwich",0],UNIT["degree",0.0174532925199433]]`
@@ -96,21 +500,70 @@ export const ExportDialogModal: React.FC<ExportDialogModalProps> = ({
         if (format === 'geotiff') {
           zip.file(
             'geotiff-metadata.json',
-            JSON.stringify({ crs, bbox, widthPx: w, heightPx: h, adapter: 'GDAL/COG Ready' }, null, 2)
+            JSON.stringify(
+              {
+                crs,
+                bbox: exportBBox,
+                widthPx: outW,
+                heightPx: outH,
+                pixelSizeX: Number(effPxX.toFixed(4)),
+                pixelSizeY: Number(effPxY.toFixed(4)),
+                units: unitLabel,
+                pixelSizeMetersX: Number(effMetersX.toFixed(4)),
+                pixelSizeMetersY: Number(effMetersY.toFixed(4)),
+                croppedTo: effectiveCropMask?.label ?? null,
+                transparentNoData: usePngAlpha,
+                adapter: 'GDAL/COG Ready',
+              },
+              null,
+              2
+            )
           );
         }
         const blob = await zip.generateAsync({ type: 'blob' });
         triggerBrowserDownload(blob, `${safeSlug}-${format}.zip`);
-        setStatus(`Exported georeferenced raster + .jgw world file + .prj (${w}×${h}px)`);
+        const cropNote = effectiveCropMask ? ` · cropped to "${effectiveCropMask.label}"` : '';
+        setStatus(
+          `Exported georeferenced ${imgExt.toUpperCase()} + .${worldExt} + .prj (${outW.toLocaleString()}×${outH.toLocaleString()} px · ${formatSmartNumber(effPxX)} ${unitLabel} × ${formatSmartNumber(effPxY)} ${unitLabel}/px${cropNote})`
+        );
       } else if (format === 'mbtiles') {
-        const dataUrl = canvas?.toDataURL('image/png') ?? null;
-        const blob = await exportMBTilesBundle(projectName, bbox, zoom, dataUrl, layers);
-        triggerBrowserDownload(blob, `${safeSlug}-mbtiles-bundle.zip`);
-        setStatus(`Built MBTiles tile pyramid manifest & vector package (${safeSlug}-mbtiles-bundle.zip)`);
+        setMbtilesProgress({ done: 0, total: mbtilesEstimate.totalTiles, z: mbtilesMinZoom });
+        const { blob, tileCount, minZoom, maxZoom } = await exportSingleMBTilesBlob({
+          projectName,
+          bbox: exportBBox,
+          minZoom: mbtilesMinZoom,
+          maxZoom: mbtilesMaxZoom,
+          tileFormat: mbtilesTileFormat,
+          layers,
+          crs,
+          units,
+          isDarkTheme,
+          offlineMode,
+          cropPolygon: effectiveCropMask,
+          onProgress: (done, total, z) => setMbtilesProgress({ done, total, z }),
+        });
+        triggerBrowserDownload(blob, `${safeSlug}.mbtiles`);
+        const sizeKb = blob.size >= 1024 * 1024
+          ? `${(blob.size / (1024 * 1024)).toFixed(2)} MB`
+          : `${Math.max(1, Math.round(blob.size / 1024))} KB`;
+        const cropNote = effectiveCropMask ? ` · cropped to "${effectiveCropMask.label}"` : '';
+        setStatus(
+          `Exported single SQLite MBTiles file ${safeSlug}.mbtiles (${tileCount} ${mbtilesTileFormat.toUpperCase()} tiles · z${minZoom}–z${maxZoom} · ${sizeKb}${cropNote})`
+        );
       } else if (format === 'ascii-dem') {
-        const asc = await exportASCIIGridText(bbox, 90, 70);
+        const { outW, outH, effPxX, effPxY } = resolutionPlan;
+        const asc = await exportASCIIGridText(
+          exportBBox,
+          outW,
+          outH,
+          offlineMode,
+          effectiveCropMask
+        );
         triggerBrowserDownload(new Blob([asc], { type: 'text/plain;charset=utf-8' }), `${safeSlug}-3dep.asc`);
-        setStatus(`Exported 3DEP ESRI ASCII Grid DEM (${safeSlug}-3dep.asc)`);
+        const cropNote = effectiveCropMask ? ` · cropped to "${effectiveCropMask.label}"` : '';
+        setStatus(
+          `Exported 3DEP ESRI ASCII Grid DEM (${outW}×${outH} cells · ${formatSmartNumber(effPxX)} ${unitLabel} × ${formatSmartNumber(effPxY)} ${unitLabel}/cell${cropNote})`
+        );
       } else if (format === 'pdf') {
         const pdf = new jsPDF({ orientation: 'landscape', unit: 'mm', format: 'letter' });
         if (canvas) {
@@ -121,7 +574,10 @@ export const ExportDialogModal: React.FC<ExportDialogModalProps> = ({
         pdf.save(`${safeSlug}-map.pdf`);
         setStatus(`Exported PDF map sheet (${safeSlug}-map.pdf)`);
       }
+    } catch (err) {
+      setStatus(`Export error: ${err instanceof Error ? err.message : 'Unable to complete export'}`);
     } finally {
+      setMbtilesProgress(null);
       setBusy(false);
     }
   };
@@ -154,20 +610,20 @@ export const ExportDialogModal: React.FC<ExportDialogModalProps> = ({
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4">
-      <div className="w-full max-w-2xl rounded-md bg-white dark:bg-[#151c27] border border-slate-300 dark:border-slate-700 shadow-2xl overflow-hidden">
-        <div className="px-4 py-3 flex items-center justify-between border-b border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-[#1a2230]">
+      <div className="w-full max-w-2xl max-h-[92vh] rounded-md bg-white dark:bg-[#151c27] border border-slate-300 dark:border-slate-700 shadow-2xl overflow-hidden flex flex-col">
+        <div className="px-4 py-3 flex items-center justify-between border-b border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-[#1a2230] shrink-0">
           <div className="flex items-center gap-2">
             <Download className="w-4 h-4 text-emerald-500" />
             <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
               High-Resolution Export & Save Project for Web
             </h2>
           </div>
-          <button type="button" onClick={onClose} className="p-1 text-slate-500 hover:text-white">
+          <button type="button" onClick={onClose} className="p-1 text-slate-500 hover:text-slate-900 dark:hover:text-white">
             <X className="w-4 h-4" />
           </button>
         </div>
 
-        <div className="px-4 pt-3 flex items-center gap-3 border-b border-slate-200 dark:border-slate-800 text-xs">
+        <div className="px-4 pt-3 flex items-center gap-3 border-b border-slate-200 dark:border-slate-800 text-xs shrink-0">
           <button
             type="button"
             onClick={() => setTab('formats')}
@@ -194,14 +650,14 @@ export const ExportDialogModal: React.FC<ExportDialogModalProps> = ({
         </div>
 
         {tab === 'formats' ? (
-          <div className="p-4 space-y-4 text-xs">
+          <div className="p-4 space-y-4 text-xs overflow-y-auto">
             <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
               {(
                 [
                   { id: 'jpg-jgw', title: 'JPG + JGW World File', sub: 'Georeferenced raster + .prj' },
                   { id: 'geotiff', title: 'GeoTIFF / COG Bundle', sub: 'GDAL-ready georef metadata' },
                   { id: 'kmz', title: 'Google Earth KMZ', sub: 'Compressed KML 2.2 vectors' },
-                  { id: 'mbtiles', title: 'MBTiles Archive', sub: 'Offline tile pyramid manifest' },
+                  { id: 'mbtiles', title: 'MBTiles (.mbtiles)', sub: 'Single SQLite 3 tile archive' },
                   { id: 'geojson', title: 'GeoJSON (RFC 7946)', sub: 'All visible vector layers' },
                   { id: 'ascii-dem', title: 'ESRI ASCII DEM (.asc)', sub: '3DEP elevation grid' },
                   { id: 'pdf', title: 'Quick Map PDF', sub: 'Direct viewport PDF sheet' },
@@ -223,27 +679,470 @@ export const ExportDialogModal: React.FC<ExportDialogModalProps> = ({
               ))}
             </div>
 
-            {(format === 'jpg-jgw' || format === 'geotiff') && (
-              <div className="flex items-center justify-between p-2.5 rounded bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
-                <span className="text-slate-700 dark:text-slate-200 font-medium">
-                  Raster Export Resolution Multiplier
-                </span>
-                <div className="flex items-center gap-1.5">
-                  {[1, 2, 4].map((sc) => (
+            {isCropCapableFormat && (
+              <div className="p-3 rounded bg-slate-50 dark:bg-slate-900/90 border border-slate-200 dark:border-slate-800 space-y-2">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <label className="flex items-center gap-1.5 text-xs font-semibold text-slate-800 dark:text-slate-100">
+                    <Pentagon className="w-3.5 h-3.5 text-emerald-500" />
+                    Crop Export to Polygon Boundary (Optional)
+                  </label>
+                  <button
+                    type="button"
+                    onClick={() => onRequestDrawCropPolygon(format)}
+                    className="inline-flex items-center gap-1 px-2 py-1 rounded border border-emerald-500/40 bg-emerald-500/10 text-[11px] font-medium text-emerald-700 dark:text-emerald-300 hover:bg-emerald-500/20"
+                  >
+                    <Pentagon className="w-3 h-3" />
+                    Draw Crop Polygon on Map
+                  </button>
+                </div>
+
+                <select
+                  value={selectedCropId}
+                  onChange={(e) => setSelectedCropId(e.target.value)}
+                  className="w-full px-2.5 py-1.5 rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-xs text-slate-900 dark:text-slate-100 focus:outline-none focus:border-emerald-500"
+                >
+                  <option value="">None — Export full current map view</option>
+                  {cropMaskOptions.map((opt) => (
+                    <option key={opt.id} value={opt.id}>
+                      {opt.label}
+                    </option>
+                  ))}
+                </select>
+
+                {effectiveCropMask ? (
+                  <div className="space-y-1.5">
+                    <div className="text-[10.5px] text-emerald-700 dark:text-emerald-300">
+                      Cropping export extent & pixels strictly inside &ldquo;{effectiveCropMask.label}&rdquo;
+                      {format === 'ascii-dem'
+                        ? ' (outside cells written as -9999 NoData).'
+                        : format === 'mbtiles'
+                          ? mbtilesTileFormat === 'png'
+                            ? ' (outside pixels transparent in PNG tiles).'
+                            : ' (outside pixels masked in JPG tiles).'
+                          : '.'}
+                    </div>
+                    {(format === 'jpg-jgw' || format === 'geotiff') && (
+                      <label className="flex items-center gap-2 text-[11px] text-slate-700 dark:text-slate-300 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={transparentOutsideCrop}
+                          onChange={(e) => setTransparentOutsideCrop(e.target.checked)}
+                          className="accent-emerald-600"
+                        />
+                        <span>
+                          Make area outside polygon transparent (exports PNG + .pgw world file instead of white-matte JPG)
+                        </span>
+                      </label>
+                    )}
+                  </div>
+                ) : (
+                  <div className="text-[10.5px] text-slate-500 dark:text-slate-400">
+                    Pick any loaded polygon layer/feature or draw a crop polygon on the map to export only the area inside it.
+                  </div>
+                )}
+              </div>
+            )}
+
+            {isRasterFormat && (
+              <div className="p-3 rounded bg-slate-50 dark:bg-slate-900/90 border border-slate-200 dark:border-slate-800 space-y-3">
+                {/* Header & Mode Switch */}
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <div className="text-xs font-semibold text-slate-800 dark:text-slate-100">
+                      Output Raster Resolution ({units === 'imperial' ? 'Imperial · ft' : 'Metric · m'})
+                    </div>
+                    <div className="text-[10.5px] font-mono text-slate-500 dark:text-slate-400 mt-0.5 tabular-nums">
+                      Map Extent: {formatSmartNumber(extentWUnits)} {unitLabel} × {formatSmartNumber(extentHUnits)} {unitLabel}
+                    </div>
+                  </div>
+                  <div className="inline-flex rounded border border-slate-300 dark:border-slate-700 overflow-hidden text-[11px]">
                     <button
-                      key={sc}
                       type="button"
-                      onClick={() => setResolutionScale(sc)}
-                      className={`px-2.5 py-1 rounded font-mono border ${
-                        resolutionScale === sc
-                          ? 'bg-emerald-600 text-white border-emerald-500'
-                          : 'border-slate-300 dark:border-slate-700'
+                      onClick={() => setResMode('pixel-size')}
+                      className={`px-2.5 py-1 font-medium transition-colors ${
+                        resMode === 'pixel-size'
+                          ? 'bg-emerald-600 text-white'
+                          : 'bg-white dark:bg-slate-800 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-700'
                       }`}
                     >
-                      {sc}× ({sc * 96} DPI)
+                      Pixel Size ({unitLabel})
                     </button>
-                  ))}
+                    <button
+                      type="button"
+                      onClick={() => setResMode('dimensions')}
+                      className={`px-2.5 py-1 font-medium border-l border-slate-300 dark:border-slate-700 transition-colors ${
+                        resMode === 'dimensions'
+                          ? 'bg-emerald-600 text-white'
+                          : 'bg-white dark:bg-slate-800 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-700'
+                      }`}
+                    >
+                      Dimensions (px)
+                    </button>
+                  </div>
                 </div>
+
+                {resMode === 'pixel-size' ? (
+                  <div className="space-y-2.5">
+                    <div className="flex flex-wrap items-end gap-2">
+                      <label className="flex-1 min-w-[120px] space-y-1">
+                        <span className="text-[10.5px] font-medium text-slate-600 dark:text-slate-400">
+                          Pixel Width (X · {unitLabel})
+                        </span>
+                        <div className="relative">
+                          <input
+                            type="number"
+                            min={0.05}
+                            step="any"
+                            value={pixelSizeXInput}
+                            onChange={(e) => handlePixelSizeXChange(e.target.value)}
+                            className="w-full pr-8 pl-2.5 py-1.5 rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 font-mono text-xs tabular-nums text-slate-900 dark:text-slate-100 focus:outline-none focus:border-emerald-500"
+                          />
+                          <span className="absolute right-2.5 top-1/2 -translate-y-1/2 text-[10.5px] font-mono text-slate-400 pointer-events-none">
+                            {unitLabel}
+                          </span>
+                        </div>
+                      </label>
+
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const next = !lockSquare;
+                          setLockSquare(next);
+                          if (next) setPixelSizeYInput(pixelSizeXInput);
+                        }}
+                        title={lockSquare ? 'Square pixels locked (X = Y)' : 'Square pixels unlocked (independent X & Y)'}
+                        className={`mb-0.5 p-1.5 rounded border transition-colors ${
+                          lockSquare
+                            ? 'border-emerald-500 bg-emerald-50 dark:bg-emerald-950/50 text-emerald-600 dark:text-emerald-400'
+                            : 'border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-500'
+                        }`}
+                      >
+                        {lockSquare ? <Link2 className="w-3.5 h-3.5" /> : <Unlink2 className="w-3.5 h-3.5" />}
+                      </button>
+
+                      <label className="flex-1 min-w-[120px] space-y-1">
+                        <span className="text-[10.5px] font-medium text-slate-600 dark:text-slate-400">
+                          Pixel Height (Y · {unitLabel})
+                        </span>
+                        <div className="relative">
+                          <input
+                            type="number"
+                            min={0.05}
+                            step="any"
+                            value={lockSquare ? pixelSizeXInput : pixelSizeYInput}
+                            onChange={(e) => handlePixelSizeYChange(e.target.value)}
+                            className="w-full pr-8 pl-2.5 py-1.5 rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 font-mono text-xs tabular-nums text-slate-900 dark:text-slate-100 focus:outline-none focus:border-emerald-500"
+                          />
+                          <span className="absolute right-2.5 top-1/2 -translate-y-1/2 text-[10.5px] font-mono text-slate-400 pointer-events-none">
+                            {unitLabel}
+                          </span>
+                        </div>
+                      </label>
+                    </div>
+
+                    {/* Quick Ground Pixel Size Presets */}
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span className="text-[10.5px] text-slate-500 dark:text-slate-400 mr-0.5">Presets:</span>
+                      {pixelPresets.map((preset) => {
+                        const isActive =
+                          Math.abs(Number(pixelSizeXInput) - preset) < 1e-6 &&
+                          Math.abs(Number(lockSquare ? pixelSizeXInput : pixelSizeYInput) - preset) < 1e-6;
+                        return (
+                          <button
+                            key={preset}
+                            type="button"
+                            onClick={() => applyPixelSizePreset(preset)}
+                            className={`px-2 py-0.5 rounded font-mono text-[10.5px] border transition-colors ${
+                              isActive
+                                ? 'bg-emerald-600 text-white border-emerald-500'
+                                : 'bg-white dark:bg-slate-950 border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-300 hover:border-emerald-500'
+                            }`}
+                          >
+                            {preset}×{preset} {unitLabel}
+                          </button>
+                        );
+                      })}
+                      <button
+                        type="button"
+                        onClick={() => applyPixelSizePreset(screenPxSize)}
+                        title="Match current screen pixel size"
+                        className="px-2 py-0.5 rounded font-mono text-[10.5px] border bg-white dark:bg-slate-950 border-slate-300 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:border-emerald-500"
+                      >
+                        Screen ({formatSmartNumber(screenPxSize)} {unitLabel})
+                      </button>
+                    </div>
+                  </div>
+                ) : (
+                  <div className="space-y-2.5">
+                    <div className="flex flex-wrap items-end gap-2">
+                      <label className="flex-1 min-w-[120px] space-y-1">
+                        <span className="text-[10.5px] font-medium text-slate-600 dark:text-slate-400">
+                          Width ({isDemFormat ? 'cols' : 'px'})
+                        </span>
+                        <input
+                          type="number"
+                          min={2}
+                          max={resolutionPlan.maxDim}
+                          step={1}
+                          value={dimWInput}
+                          onChange={(e) => handleDimWChange(e.target.value)}
+                          className="w-full px-2.5 py-1.5 rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 font-mono text-xs tabular-nums text-slate-900 dark:text-slate-100 focus:outline-none focus:border-emerald-500"
+                        />
+                      </label>
+
+                      <button
+                        type="button"
+                        onClick={() => setLockSquare((l) => !l)}
+                        title={lockSquare ? 'Aspect ratio locked' : 'Aspect ratio unlocked'}
+                        className={`mb-0.5 p-1.5 rounded border transition-colors ${
+                          lockSquare
+                            ? 'border-emerald-500 bg-emerald-50 dark:bg-emerald-950/50 text-emerald-600 dark:text-emerald-400'
+                            : 'border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-500'
+                        }`}
+                      >
+                        {lockSquare ? <Link2 className="w-3.5 h-3.5" /> : <Unlink2 className="w-3.5 h-3.5" />}
+                      </button>
+
+                      <label className="flex-1 min-w-[120px] space-y-1">
+                        <span className="text-[10.5px] font-medium text-slate-600 dark:text-slate-400">
+                          Height ({isDemFormat ? 'rows' : 'px'})
+                        </span>
+                        <input
+                          type="number"
+                          min={2}
+                          max={resolutionPlan.maxDim}
+                          step={1}
+                          value={dimHInput}
+                          onChange={(e) => handleDimHChange(e.target.value)}
+                          className="w-full px-2.5 py-1.5 rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 font-mono text-xs tabular-nums text-slate-900 dark:text-slate-100 focus:outline-none focus:border-emerald-500"
+                        />
+                      </label>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span className="text-[10.5px] text-slate-500 dark:text-slate-400 mr-0.5">Presets:</span>
+                      {(isDemFormat ? [64, 128, 256, 512] : [1024, 2048, 4096, 6144]).map((w) => (
+                        <button
+                          key={w}
+                          type="button"
+                          onClick={() => applyDimPreset(w)}
+                          className="px-2 py-0.5 rounded font-mono text-[10.5px] border bg-white dark:bg-slate-950 border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-300 hover:border-emerald-500"
+                        >
+                          {w} {isDemFormat ? 'cols' : 'px'}
+                        </button>
+                      ))}
+                      {!isDemFormat && (
+                        <button
+                          type="button"
+                          onClick={() => applyDimPreset(Math.round(viewCssW))}
+                          className="px-2 py-0.5 rounded font-mono text-[10.5px] border bg-white dark:bg-slate-950 border-slate-300 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:border-emerald-500"
+                        >
+                          Screen ({Math.round(viewCssW)}px)
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                )}
+
+                {/* Live Computed Output Summary */}
+                <div className="pt-2 border-t border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono tabular-nums">
+                  <span className="text-slate-700 dark:text-slate-200">
+                    Output:{' '}
+                    <strong className="text-emerald-600 dark:text-emerald-400">
+                      {resolutionPlan.outW.toLocaleString()} × {resolutionPlan.outH.toLocaleString()}{' '}
+                      {isDemFormat ? 'cells' : 'px'}
+                    </strong>
+                    {!isDemFormat && (
+                      <span className="text-slate-500 dark:text-slate-400">
+                        {' '}
+                        ({((resolutionPlan.outW * resolutionPlan.outH) / 1_000_000).toFixed(2)} MP)
+                      </span>
+                    )}
+                  </span>
+                  <span className="text-slate-600 dark:text-slate-300">
+                    Pixel Size:{' '}
+                    <strong>
+                      {formatSmartNumber(resolutionPlan.effPxX)} {unitLabel} ×{' '}
+                      {formatSmartNumber(resolutionPlan.effPxY)} {unitLabel}
+                    </strong>
+                  </span>
+                </div>
+
+                {resolutionPlan.clamped && (
+                  <div className="flex items-start gap-2 p-2 rounded bg-amber-50 dark:bg-amber-950/40 border border-amber-300 dark:border-amber-800 text-[11px] text-amber-800 dark:text-amber-200">
+                    <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5 text-amber-500" />
+                    <span>
+                      Requested {resolutionPlan.reqW.toLocaleString()}×{resolutionPlan.reqH.toLocaleString()}{' '}
+                      exceeds the {isDemFormat ? `${MAX_DEM_DIM}×${MAX_DEM_DIM} DEM grid` : `${MAX_IMAGE_DIM}px raster`} limit
+                      for this extent and was scaled to{' '}
+                      <strong>
+                        {resolutionPlan.outW.toLocaleString()}×{resolutionPlan.outH.toLocaleString()}
+                      </strong>{' '}
+                      ({formatSmartNumber(resolutionPlan.effPxX)}×{formatSmartNumber(resolutionPlan.effPxY)} {unitLabel}).
+                      Zoom in closer for finer ground pixel sizes.
+                    </span>
+                  </div>
+                )}
+              </div>
+            )}
+
+            {format === 'mbtiles' && (
+              <div className="p-3 rounded bg-slate-50 dark:bg-slate-900/90 border border-slate-200 dark:border-slate-800 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <div className="text-xs font-semibold text-slate-800 dark:text-slate-100">
+                      MBTiles 1.3 Single-File SQLite Pyramid (.mbtiles)
+                    </div>
+                    <div className="text-[10.5px] font-mono text-slate-500 dark:text-slate-400 mt-0.5 tabular-nums">
+                      Map Extent: {formatSmartNumber(extentWUnits)} {unitLabel} × {formatSmartNumber(extentHUnits)} {unitLabel}
+                    </div>
+                  </div>
+                  <div className="inline-flex rounded border border-slate-300 dark:border-slate-700 overflow-hidden text-[11px]">
+                    {(['png', 'jpg'] as const).map((tf) => (
+                      <button
+                        key={tf}
+                        type="button"
+                        onClick={() => setMbtilesTileFormat(tf)}
+                        className={`px-2.5 py-1 font-medium uppercase transition-colors ${
+                          tf === 'jpg' ? 'border-l border-slate-300 dark:border-slate-700' : ''
+                        } ${
+                          mbtilesTileFormat === tf
+                            ? 'bg-emerald-600 text-white'
+                            : 'bg-white dark:bg-slate-800 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-700'
+                        }`}
+                      >
+                        {tf === 'png' ? 'PNG (Crisp)' : 'JPG (Compact)'}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-2 gap-3">
+                  <label className="space-y-1">
+                    <span className="text-[10.5px] font-medium text-slate-600 dark:text-slate-400">
+                      Min Zoom Level
+                    </span>
+                    <input
+                      type="number"
+                      min={2}
+                      max={19}
+                      value={mbtilesMinZoom}
+                      onChange={(e) => {
+                        const v = Math.max(2, Math.min(19, Math.round(Number(e.target.value) || 2)));
+                        setMbtilesMinZoom(v);
+                        if (v > mbtilesMaxZoom) setMbtilesMaxZoom(v);
+                      }}
+                      className="w-full px-2.5 py-1.5 rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 font-mono text-xs tabular-nums text-slate-900 dark:text-slate-100 focus:outline-none focus:border-emerald-500"
+                    />
+                  </label>
+                  <label className="space-y-1">
+                    <span className="text-[10.5px] font-medium text-slate-600 dark:text-slate-400">
+                      Max Zoom Level
+                    </span>
+                    <input
+                      type="number"
+                      min={2}
+                      max={19}
+                      value={mbtilesMaxZoom}
+                      onChange={(e) => {
+                        const v = Math.max(2, Math.min(19, Math.round(Number(e.target.value) || 2)));
+                        setMbtilesMaxZoom(v);
+                        if (v < mbtilesMinZoom) setMbtilesMinZoom(v);
+                      }}
+                      className="w-full px-2.5 py-1.5 rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 font-mono text-xs tabular-nums text-slate-900 dark:text-slate-100 focus:outline-none focus:border-emerald-500"
+                    />
+                  </label>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <span className="text-[10.5px] text-slate-500 dark:text-slate-400 mr-0.5">Presets:</span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setMbtilesMinZoom(defaultBaseZoom);
+                      setMbtilesMaxZoom(defaultBaseZoom);
+                    }}
+                    className="px-2 py-0.5 rounded font-mono text-[10.5px] border bg-white dark:bg-slate-950 border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-300 hover:border-emerald-500"
+                  >
+                    Current (z{defaultBaseZoom})
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setMbtilesMinZoom(Math.max(2, defaultBaseZoom - 2));
+                      setMbtilesMaxZoom(defaultBaseZoom);
+                    }}
+                    className="px-2 py-0.5 rounded font-mono text-[10.5px] border bg-white dark:bg-slate-950 border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-300 hover:border-emerald-500"
+                  >
+                    Overview (z{Math.max(2, defaultBaseZoom - 2)}–z{defaultBaseZoom})
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setMbtilesMinZoom(Math.max(2, defaultBaseZoom - 1));
+                      setMbtilesMaxZoom(Math.min(19, defaultBaseZoom + 1));
+                    }}
+                    className="px-2 py-0.5 rounded font-mono text-[10.5px] border bg-white dark:bg-slate-950 border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-300 hover:border-emerald-500"
+                  >
+                    Detailed (z{Math.max(2, defaultBaseZoom - 1)}–z{Math.min(19, defaultBaseZoom + 1)})
+                  </button>
+                </div>
+
+                <div className="pt-2 border-t border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono tabular-nums">
+                  <span className="text-slate-700 dark:text-slate-200">
+                    Tiles:{' '}
+                    <strong
+                      className={
+                        mbtilesEstimate.exceedsLimit
+                          ? 'text-amber-600 dark:text-amber-400'
+                          : 'text-emerald-600 dark:text-emerald-400'
+                      }
+                    >
+                      {mbtilesEstimate.totalTiles.toLocaleString()}
+                    </strong>{' '}
+                    <span className="text-slate-500 dark:text-slate-400">
+                      (z{mbtilesMinZoom}–z{mbtilesMaxZoom}, 256×256 {mbtilesTileFormat.toUpperCase()})
+                    </span>
+                  </span>
+                  <span className="text-slate-600 dark:text-slate-300">
+                    Max Zoom Pixel Size:{' '}
+                    <strong>
+                      {formatSmartNumber(mbtilesMaxZoomPixelSize)} {unitLabel}/px
+                    </strong>
+                  </span>
+                </div>
+
+                {mbtilesEstimate.exceedsLimit && (
+                  <div className="flex items-start gap-2 p-2 rounded bg-amber-50 dark:bg-amber-950/40 border border-amber-300 dark:border-amber-800 text-[11px] text-amber-800 dark:text-amber-200">
+                    <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5 text-amber-500" />
+                    <span>
+                      {mbtilesEstimate.totalTiles.toLocaleString()} tiles exceeds the {MAX_MBTILES_TILES}-tile
+                      limit. Lower Max Zoom or zoom into a smaller area before exporting.
+                    </span>
+                  </div>
+                )}
+
+                {mbtilesProgress && (
+                  <div className="space-y-1">
+                    <div className="flex items-center justify-between text-[10.5px] font-mono text-emerald-700 dark:text-emerald-400 tabular-nums">
+                      <span>Packing SQLite .mbtiles (zoom {mbtilesProgress.z})...</span>
+                      <span>
+                        {mbtilesProgress.done} / {mbtilesProgress.total} tiles
+                      </span>
+                    </div>
+                    <div className="h-1.5 w-full rounded bg-slate-200 dark:bg-slate-800 overflow-hidden">
+                      <div
+                        className="h-full bg-emerald-500 transition-all duration-150"
+                        style={{
+                          width: `${Math.min(
+                            100,
+                            Math.round((mbtilesProgress.done / Math.max(1, mbtilesProgress.total)) * 100)
+                          )}%`,
+                        }}
+                      />
+                    </div>
+                  </div>
+                )}
               </div>
             )}
 
@@ -251,7 +1150,7 @@ export const ExportDialogModal: React.FC<ExportDialogModalProps> = ({
               <div className="text-[11px] font-semibold text-slate-700 dark:text-slate-300 mb-1.5">
                 Registered Import/Export Drivers ({SUPPORTED_FORMATS.length})
               </div>
-              <div className="max-h-28 overflow-y-auto text-[10.5px] font-mono text-slate-500 dark:text-slate-400 grid grid-cols-2 gap-x-4 gap-y-1">
+              <div className="max-h-24 overflow-y-auto text-[10.5px] font-mono text-slate-500 dark:text-slate-400 grid grid-cols-2 gap-x-4 gap-y-1">
                 {SUPPORTED_FORMATS.map((f) => (
                   <div key={f.id} className="truncate">
                     {f.label} ({f.extensions.join(', ')})
@@ -276,16 +1175,22 @@ export const ExportDialogModal: React.FC<ExportDialogModalProps> = ({
               </button>
               <button
                 type="button"
-                disabled={busy}
+                disabled={busy || (format === 'mbtiles' && mbtilesEstimate.exceedsLimit)}
                 onClick={handleExportFormat}
-                className="px-4 py-1.5 rounded bg-emerald-600 hover:bg-emerald-700 text-white font-semibold"
+                className="px-4 py-1.5 rounded bg-emerald-600 hover:bg-emerald-700 text-white font-semibold disabled:opacity-60"
               >
-                {busy ? 'Exporting...' : `Export ${format.toUpperCase()}`}
+                {busy
+                  ? format === 'mbtiles'
+                    ? 'Building .mbtiles...'
+                    : 'Rendering & Exporting...'
+                  : format === 'mbtiles'
+                    ? 'Export .mbtiles'
+                    : `Export ${format.toUpperCase()}`}
               </button>
             </div>
           </div>
         ) : (
-          <div className="p-4 space-y-4 text-xs">
+          <div className="p-4 space-y-4 text-xs overflow-y-auto">
             <p className="text-slate-600 dark:text-slate-300 leading-relaxed">
               Package this project into a lightweight <span className="font-mono">.topopress.json</span> manifest (CRS, basemap URL, symbology rules, and embedded or external GeoJSON vector assets) ready to host on Dropbox and open directly in the standalone <span className="font-mono">/web-viewer</span> GitHub Pages app.
             </p>

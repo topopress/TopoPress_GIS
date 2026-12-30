@@ -229,11 +229,24 @@ export const TerrainViewport3D: React.FC<TerrainViewport3DProps> = ({
     const controls = new OrbitControls(camera, renderer.domElement);
     controls.enableDamping = !isSoftwareGl;
     controls.dampingFactor = 0.08;
+    controls.enableZoom = true;
+    controls.enablePan = true;
+    controls.mouseButtons = {
+      LEFT: THREE.MOUSE.ROTATE,
+      MIDDLE: THREE.MOUSE.PAN,
+      RIGHT: THREE.MOUSE.DOLLY,
+    };
     controls.maxPolarAngle = Math.PI * 0.485;
     controls.minDistance = 4;
     controls.maxDistance = 65;
     controls.target.set(0, 1.4, 0);
     controlsRef.current = controls;
+
+    // Prevent browser autoscroll circle when middle-clicking to pan
+    const preventMiddleAutoScroll = (e: MouseEvent) => {
+      if (e.button === 1) e.preventDefault();
+    };
+    renderer.domElement.addEventListener('mousedown', preventMiddleAutoScroll);
 
     // 3-point warm/cool outdoor studio rig
     const hemi = new THREE.HemisphereLight(0xcbe2ff, 0x3b352c, 0.78);
@@ -360,6 +373,7 @@ export const TerrainViewport3D: React.FC<TerrainViewport3DProps> = ({
       controls.dispose();
       terrainTexRef.current?.dispose();
       terrainTexRef.current = null;
+      renderer.domElement.removeEventListener('mousedown', preventMiddleAutoScroll);
       renderer.domElement.removeEventListener('webglcontextlost', onContextLost);
       renderer.dispose();
       rendererRef.current = null;
@@ -478,7 +492,7 @@ export const TerrainViewport3D: React.FC<TerrainViewport3DProps> = ({
   const matchedOverlayCanvas =
     overlayState && overlayState.bboxKey === demBBoxKey ? overlayState.canvas : null;
 
-  // Rebuild 3D Terrain Mesh + Draped/Elevated Vector Overlays + Line of Sight Ray
+  // Rebuild 3D Terrain Mesh + Draped/Elevated Vector Overlays + Terrain Profile Line
   useEffect(() => {
     const group = terrainGroupRef.current;
     const renderer = rendererRef.current;
@@ -796,13 +810,23 @@ export const TerrainViewport3D: React.FC<TerrainViewport3DProps> = ({
     }
     group.add(vecGroup);
 
-    // Draw Line-of-Sight ray, placed profile points, and live hover beacon if active
+    // Draw terrain-draped profile line, placed profile points, and live hover beacon if active
     if (profileLine) {
-      const p0 = lonLatToWorld(profileLine[0][0], profileLine[0][1], null, 0.25);
-      const p1 = lonLatToWorld(profileLine[1][0], profileLine[1][1], null, 0.25);
-      const losGeo = new THREE.BufferGeometry().setFromPoints([p0, p1]);
-      const losMat = new THREE.LineBasicMaterial({ color: 0xf97316 });
-      group.add(new THREE.Line(losGeo, losMat));
+      const profSteps = 48;
+      const profPts: THREE.Vector3[] = [];
+      for (let s = 0; s <= profSteps; s++) {
+        const t = s / profSteps;
+        const lon = profileLine[0][0] + (profileLine[1][0] - profileLine[0][0]) * t;
+        const lat = profileLine[0][1] + (profileLine[1][1] - profileLine[0][1]) * t;
+        if (inExpandedBBox(lon, lat)) {
+          profPts.push(lonLatToWorld(lon, lat, null, 0.08));
+        }
+      }
+      if (profPts.length >= 2) {
+        const profGeo = new THREE.BufferGeometry().setFromPoints(profPts);
+        const profMat = new THREE.LineBasicMaterial({ color: 0xf97316 });
+        group.add(new THREE.Line(profGeo, profMat));
+      }
 
       for (const pt of profilePoints) {
         if (!inExpandedBBox(pt.lon, pt.lat)) continue;

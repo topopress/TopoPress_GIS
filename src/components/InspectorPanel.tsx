@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   Activity,
   Bookmark as BookmarkIcon,
@@ -9,6 +9,7 @@ import {
   Plus,
   RefreshCw,
   ShieldCheck,
+  Table2,
   Trash2,
 } from 'lucide-react';
 import type {
@@ -22,11 +23,15 @@ import type {
 } from '../gis/types';
 import { ENGINE_ADAPTERS } from '../gis/geoprocessing';
 import { tileCache } from '../gis/onlineCatalog';
+import { AttributeKeyValueTable } from './FeatureIdentifyPopup';
+
+export type InspectorTab = 'style' | 'feature' | 'terrain' | 'cache';
 
 interface InspectorPanelProps {
   width: number;
   activeLayer: GISLayer | null;
   selectedFeature: { layer: GISLayer; feature: GeoFeature } | null;
+  requestedTab?: { tab: InspectorTab; nonce: number } | null;
   bookmarks: Bookmark[];
   profileSamples: ProfileSample[];
   units: UnitsSystem;
@@ -39,17 +44,17 @@ interface InspectorPanelProps {
   onStartProfileTool: () => void;
   onOpenProfileWindow: () => void;
   onClearProfile: () => void;
+  onOpenAttributeTable?: () => void;
   onVectorOp: (op: 'buffer' | 'simplify' | 'merge' | 'dissolve' | 'clip') => void;
   onToggleOffline: () => void;
   onCollapse: () => void;
 }
 
-type InspectorTab = 'style' | 'feature' | 'terrain' | 'cache';
-
 export const InspectorPanel: React.FC<InspectorPanelProps> = ({
   width,
   activeLayer,
   selectedFeature,
+  requestedTab,
   bookmarks,
   profileSamples,
   units,
@@ -62,6 +67,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
   onStartProfileTool,
   onOpenProfileWindow,
   onClearProfile,
+  onOpenAttributeTable,
   onVectorOp,
   onToggleOffline,
   onCollapse,
@@ -69,6 +75,12 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
   const [tab, setTab] = useState<InspectorTab>('style');
   const [cacheTick, setCacheTick] = useState(0);
   const [manifestVerified, setManifestVerified] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (requestedTab) {
+      setTab(requestedTab.tab);
+    }
+  }, [requestedTab]);
 
   const cacheStats = tileCache.getStats();
   void cacheTick;
@@ -80,7 +92,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
     });
   };
 
-  // Compact launcher for the floating draggable Terrain Elevation & LOS Profile window
+  // Compact launcher for the floating draggable Terrain Elevation Profile window
   const renderProfileLauncher = () => {
     const hasProfile = profileSamples.length >= 2;
     const totalDistM = hasProfile ? profileSamples[profileSamples.length - 1].distanceM : 0;
@@ -97,7 +109,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
       <div className="p-3 border border-slate-200 dark:border-slate-800 rounded bg-slate-50 dark:bg-slate-900/60 space-y-2">
         <div className="flex items-center justify-between gap-2">
           <span className="text-xs font-semibold text-slate-800 dark:text-slate-100">
-            Terrain LOS Profile
+            Terrain Profile
           </span>
           {hasProfile && (
             <span className="text-[10.5px] font-mono tabular-nums text-emerald-600 dark:text-emerald-400">
@@ -481,28 +493,41 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
 
         {tab === 'feature' && (
           <div className="space-y-3">
-            <h3 className="text-xs font-semibold text-slate-800 dark:text-slate-100">
-              Feature Attribute Inspector
-            </h3>
+            <div className="flex items-center justify-between gap-2">
+              <h3 className="text-xs font-semibold text-slate-800 dark:text-slate-100">
+                Feature Attribute Inspector
+              </h3>
+              {selectedFeature && onOpenAttributeTable && (
+                <button
+                  type="button"
+                  onClick={onOpenAttributeTable}
+                  title="Open full layer Attribute Table"
+                  className="px-2 py-0.5 text-[11px] font-medium rounded border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-200 flex items-center gap-1"
+                >
+                  <Table2 className="w-3 h-3" />
+                  <span>Table</span>
+                </button>
+              )}
+            </div>
             {!selectedFeature ? (
               <p className="text-slate-500 dark:text-slate-400">
                 Use the Select (V) or Identify (I) tool and click any vector feature on the map.
               </p>
             ) : (
               <div className="space-y-2">
-                <div className="text-[11px] text-slate-500 dark:text-slate-400 font-mono">
-                  {selectedFeature.layer.name} · {selectedFeature.feature.geometry.type}
+                <div className="flex items-center justify-between gap-2 text-[11px] text-slate-500 dark:text-slate-400 font-mono">
+                  <span className="truncate">
+                    {selectedFeature.layer.name} · {selectedFeature.feature.geometry.type}
+                  </span>
+                  <span className="shrink-0 tabular-nums">
+                    {Object.keys(selectedFeature.feature.properties).length} fields
+                  </span>
                 </div>
-                <div className="border border-slate-200 dark:border-slate-800 rounded divide-y divide-slate-200 dark:divide-slate-800">
-                  {Object.entries(selectedFeature.feature.properties).map(([k, v]) => (
-                    <div key={k} className="px-2.5 py-1.5 flex items-center justify-between gap-2 text-[11px]">
-                      <span className="font-mono text-slate-500 dark:text-slate-400">{k}</span>
-                      <span className="font-medium text-slate-900 dark:text-slate-100 text-right tabular-nums truncate">
-                        {String(v ?? '—')}
-                      </span>
-                    </div>
-                  ))}
-                </div>
+                <AttributeKeyValueTable
+                  properties={selectedFeature.feature.properties}
+                  maxHeightClass="max-h-[460px]"
+                  compact
+                />
               </div>
             )}
           </div>

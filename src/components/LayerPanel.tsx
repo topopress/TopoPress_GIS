@@ -20,7 +20,15 @@ import {
 } from 'lucide-react';
 import type { BlendMode, GISLayer } from '../gis/types';
 
-export type LayerExportFormat = 'geojson' | 'kml' | 'kmz' | 'csv-wkt' | 'layer-json' | 'dialog';
+export type LayerExportFormat =
+  | 'geojson'
+  | 'kml'
+  | 'kmz'
+  | 'csv-wkt'
+  | 'geotiff-dem'
+  | 'ascii-dem'
+  | 'layer-json'
+  | 'dialog';
 
 interface LayerPanelProps {
   width: number;
@@ -397,6 +405,14 @@ export const LayerPanel: React.FC<LayerPanelProps> = ({
                       <span>{layer.features?.length ?? 0} feat</span>
                     </>
                   )}
+                  {layer.elevationGrid && (
+                    <>
+                      <span aria-hidden="true">·</span>
+                      <span>
+                        {layer.elevationGrid.cols}×{layer.elevationGrid.rows}
+                      </span>
+                    </>
+                  )}
                 </div>
               </div>
             );
@@ -583,6 +599,30 @@ export const LayerPanel: React.FC<LayerPanelProps> = ({
                   </>
                 ) : (
                   <>
+                    {contextLayer.elevationGrid && (
+                      <>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            onExportLayer(contextLayer.id, 'geotiff-dem');
+                            setContextMenu(null);
+                          }}
+                          className="w-full px-2.5 py-1 text-left rounded text-[11px] hover:bg-emerald-600 hover:text-white"
+                        >
+                          32-bit Float GeoTIFF DEM (.tif)
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            onExportLayer(contextLayer.id, 'ascii-dem');
+                            setContextMenu(null);
+                          }}
+                          className="w-full px-2.5 py-1 text-left rounded text-[11px] hover:bg-emerald-600 hover:text-white"
+                        >
+                          ESRI ASCII Grid DEM (.asc)
+                        </button>
+                      </>
+                    )}
                     <button
                       type="button"
                       onClick={() => {

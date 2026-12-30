@@ -13,7 +13,7 @@ export const DEFAULT_SHORTCUTS: KeyboardShortcut[] = [
   { id: 'tool-identify', action: 'Identify / Inspect Feature', category: 'Selection', keys: 'I' },
   { id: 'tool-measure-dist', action: 'Measure Distance', category: 'Analysis', keys: 'M' },
   { id: 'tool-measure-area', action: 'Measure Area', category: 'Analysis', keys: 'Shift+M' },
-  { id: 'tool-profile', action: 'Elevation Profile / LOS', category: 'Terrain', keys: 'L' },
+  { id: 'tool-profile', action: 'Terrain Elevation Profile', category: 'Terrain', keys: 'L' },
   { id: 'tool-draw-point', action: 'Digitize Point', category: 'Editing', keys: 'P' },
   { id: 'tool-draw-line', action: 'Digitize LineString', category: 'Editing', keys: 'E' },
   { id: 'tool-draw-poly', action: 'Digitize Polygon', category: 'Editing', keys: 'G' },

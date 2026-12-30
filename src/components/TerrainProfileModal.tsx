@@ -97,7 +97,6 @@ function interpolateProfileAtDistance(
   samples: ProfileSample[],
   targetDistM: number
 ): ProfileSample & { slopePct: number } {
-  const first = samples[0];
   const last = samples[samples.length - 1];
   const clamped = Math.max(0, Math.min(last.distanceM, targetDistM));
 
@@ -115,28 +114,22 @@ function interpolateProfileAtDistance(
   const t = Math.max(0, Math.min(1, (clamped - a.distanceM) / segD));
 
   const elevationM = a.elevationM + (b.elevationM - a.elevationM) * t;
-  const losA = a.losHeightM ?? first.elevationM;
-  const losB = b.losHeightM ?? last.elevationM;
-  const losHeightM = losA + (losB - losA) * t;
   const lon = a.lon + (b.lon - a.lon) * t;
   const lat = a.lat + (b.lat - a.lat) * t;
   const slopePct = ((b.elevationM - a.elevationM) / segD) * 100;
-  const visibleFromStart = t < 0.5 ? a.visibleFromStart : b.visibleFromStart;
 
   return {
     distanceM: clamped,
     lon,
     lat,
     elevationM,
-    losHeightM,
-    visibleFromStart,
     slopePct,
   };
 }
 
 /**
- * Render a crisp high-resolution profile chart onto an offscreen canvas for PDF embedding.
- * Includes distance axis, elevation axis, terrain shading, LOS line, Start (A), End (B),
+ * Render a crisp high-resolution terrain profile chart onto an offscreen canvas for PDF embedding.
+ * Includes distance axis, elevation axis, terrain shading, Start (A), End (B),
  * and every placed named point with non-overlapping callouts.
  */
 function renderProfileChartToCanvas(
@@ -253,18 +246,8 @@ function renderProfileChartToCanvas(
   ctx.closePath();
   ctx.fill();
 
-  // Line-of-Sight dashed line
   const first = samples[0];
   const last = samples[samples.length - 1];
-  ctx.save();
-  ctx.strokeStyle = '#ea580c';
-  ctx.lineWidth = Math.max(1.5, 2.2 * scale);
-  ctx.setLineDash([8 * scale, 6 * scale]);
-  ctx.beginPath();
-  ctx.moveTo(toX(0), toY(first.losHeightM ?? first.elevationM));
-  ctx.lineTo(toX(totalDistM), toY(last.losHeightM ?? last.elevationM));
-  ctx.stroke();
-  ctx.restore();
 
   // Terrain elevation polyline
   ctx.strokeStyle = '#059669';
@@ -397,7 +380,6 @@ function renderProfileChartToCanvas(
   const legY = padT * 0.48;
   const items = [
     { color: '#059669', label: 'Terrain Surface', dash: false },
-    { color: '#ea580c', label: 'Line of Sight (LOS)', dash: true },
     { color: '#0284c7', label: 'Placed Points', dash: false, dot: true },
   ];
   let lx = padL + plotW;
@@ -469,7 +451,7 @@ export const TerrainProfileModal: React.FC<TerrainProfileModalProps> = ({
 
   // PDF print options
   const [showPrintPanel, setShowPrintPanel] = useState(false);
-  const [pdfTitle, setPdfTitle] = useState('Terrain Elevation & LOS Profile');
+  const [pdfTitle, setPdfTitle] = useState('Terrain Elevation Profile');
   const [paperSize, setPaperSize] = useState<PaperSizeId>('Letter');
   const [orientation, setOrientation] = useState<'landscape' | 'portrait'>('landscape');
   const [pdfStatus, setPdfStatus] = useState<string | null>(null);
@@ -524,19 +506,16 @@ export const TerrainProfileModal: React.FC<TerrainProfileModalProps> = ({
         maxE: 100,
         gainM: 0,
         lossM: 0,
-        visiblePct: 100,
       };
     }
     let minE = Infinity;
     let maxE = -Infinity;
     let gainM = 0;
     let lossM = 0;
-    let visibleCount = 0;
     for (let i = 0; i < samples.length; i++) {
       const s = samples[i];
       if (s.elevationM < minE) minE = s.elevationM;
       if (s.elevationM > maxE) maxE = s.elevationM;
-      if (s.visibleFromStart) visibleCount++;
       if (i > 0) {
         const diff = s.elevationM - samples[i - 1].elevationM;
         if (diff > 0) gainM += diff;
@@ -549,7 +528,6 @@ export const TerrainProfileModal: React.FC<TerrainProfileModalProps> = ({
       maxE,
       gainM,
       lossM,
-      visiblePct: Math.round((visibleCount / samples.length) * 100),
     };
   }, [samples]);
 
@@ -622,8 +600,6 @@ export const TerrainProfileModal: React.FC<TerrainProfileModalProps> = ({
       lon: interp.lon,
       lat: interp.lat,
       elevationM: interp.elevationM,
-      losHeightM: interp.losHeightM,
-      visibleFromStart: interp.visibleFromStart,
     });
   };
 
@@ -668,7 +644,7 @@ export const TerrainProfileModal: React.FC<TerrainProfileModalProps> = ({
     pdf.setTextColor(248, 250, 252);
     pdf.setFont('helvetica', 'bold');
     pdf.setFontSize(Math.min(18, Math.max(12, pageW * 0.045)));
-    pdf.text(pdfTitle.trim() || 'Terrain Elevation & LOS Profile', margin + 5, margin + 8.5);
+    pdf.text(pdfTitle.trim() || 'Terrain Elevation Profile', margin + 5, margin + 8.5);
 
     pdf.setFont('helvetica', 'normal');
     pdf.setFontSize(8.5);
@@ -679,7 +655,7 @@ export const TerrainProfileModal: React.FC<TerrainProfileModalProps> = ({
       margin + 14.5
     );
     pdf.text(
-      `Total Length: ${formatDist(stats.totalDistM, units)}   |   Min / Max Elev: ${formatElev(stats.minE, units)} / ${formatElev(stats.maxE, units)}   |   Gain / Loss: +${formatElevShort(stats.gainM, units)} / -${formatElevShort(stats.lossM, units)}   |   LOS Clear: ${stats.visiblePct}%`,
+      `Total Length: ${formatDist(stats.totalDistM, units)}   |   Min / Max Elev: ${formatElev(stats.minE, units)} / ${formatElev(stats.maxE, units)}   |   Gain / Loss: +${formatElevShort(stats.gainM, units)} / -${formatElevShort(stats.lossM, units)}`,
       margin + 5,
       margin + 19.3
     );
@@ -878,10 +854,10 @@ export const TerrainProfileModal: React.FC<TerrainProfileModalProps> = ({
           <GripHorizontal className="w-4 h-4 text-slate-400 shrink-0" />
           <Activity className="w-4 h-4 text-emerald-500 shrink-0" />
           <span className="text-xs font-semibold text-slate-900 dark:text-slate-100 truncate">
-            Terrain Elevation &amp; LOS Profile
+            Terrain Elevation Profile
           </span>
           <span className="hidden sm:inline text-[10.5px] font-mono text-slate-500 dark:text-slate-400 truncate">
-            · {sourceLabel} · {formatDist(stats.totalDistM, units)} · LOS {stats.visiblePct}%
+            · {sourceLabel} · {formatDist(stats.totalDistM, units)}
           </span>
         </div>
 
@@ -1007,15 +983,6 @@ export const TerrainProfileModal: React.FC<TerrainProfileModalProps> = ({
                   </span>
                   <span>Elev: {formatElev(hoveredPoint.elevationM, units)}</span>
                   <span>Grade: {hoverSlopePct >= 0 ? '+' : ''}{hoverSlopePct.toFixed(1)}%</span>
-                  <span
-                    className={
-                      hoveredPoint.visibleFromStart
-                        ? 'text-emerald-600 dark:text-emerald-400'
-                        : 'text-rose-500'
-                    }
-                  >
-                    {hoveredPoint.visibleFromStart ? 'LOS Clear' : 'LOS Obstructed'}
-                  </span>
                 </div>
                 <span className="text-slate-500 dark:text-slate-400 truncate">
                   {formatCoordinate([hoveredPoint.lon, hoveredPoint.lat], crs)}
@@ -1037,7 +1004,7 @@ export const TerrainProfileModal: React.FC<TerrainProfileModalProps> = ({
             )}
           </div>
 
-          {/* Interactive SVG Elevation & LOS Cross-Section Chart */}
+          {/* Interactive SVG Terrain Elevation Cross-Section Chart */}
           <div className="rounded border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-[#0d131c] overflow-hidden">
             <svg
               ref={svgRef}
@@ -1135,17 +1102,6 @@ export const TerrainProfileModal: React.FC<TerrainProfileModalProps> = ({
                 stroke="#10b981"
                 strokeWidth="2.2"
                 strokeLinejoin="round"
-              />
-
-              {/* Line of Sight ray */}
-              <line
-                x1={toX(0)}
-                y1={toY(first.losHeightM ?? first.elevationM)}
-                x2={toX(stats.totalDistM)}
-                y2={toY(last.losHeightM ?? last.elevationM)}
-                stroke="#f97316"
-                strokeWidth="1.5"
-                strokeDasharray="6 4"
               />
 
               {/* Plot border */}
@@ -1321,7 +1277,6 @@ export const TerrainProfileModal: React.FC<TerrainProfileModalProps> = ({
                       lon: pt.lon,
                       lat: pt.lat,
                       elevationM: pt.elevationM,
-                      visibleFromStart: true,
                     })
                   }
                   onMouseLeave={() => onHoverPointChange(null)}

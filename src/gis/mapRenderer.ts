@@ -7,7 +7,15 @@
  * - Vector layers with Single, Categorized, and Graduated symbology + blend modes + labels
  * - Coordinate Graticule, North Arrow, and Dynamic Scale Bar
  */
-import type { BBox, GeoFeature, GISLayer, LonLat, RasterShaderConfig, SymbologyRule } from './types';
+import type {
+  BBox,
+  ElevationGridData,
+  GeoFeature,
+  GISLayer,
+  LonLat,
+  RasterShaderConfig,
+  SymbologyRule,
+} from './types';
 import {
   formatGraticuleLabel,
   lonLatToTilePixel,
@@ -18,6 +26,7 @@ import {
   tilePixelToLonLat,
 } from './crs';
 import { computeTerrainDerivatives, sampleSyntheticElevationM } from './elevation';
+import { renderElevationGridToCanvas } from './demCompare';
 import { tileCache } from './onlineCatalog';
 
 export interface MapViewportState {
@@ -131,6 +140,38 @@ function hypsometricRGB(elevM: number, minM: number, maxM: number): [number, num
 
 // Reusable offscreen buffer for fast procedural terrain raster rendering
 let rasterCanvasCache: HTMLCanvasElement | null = null;
+
+// Per-DEM shaded canvas cache so imported & compared DEM grids pan/zoom at 60 FPS
+const elevationGridCanvasCache = new WeakMap<
+  ElevationGridData,
+  { key: string; canvas: HTMLCanvasElement }
+>();
+
+function renderElevationGridLayer(
+  ctx: CanvasRenderingContext2D,
+  vp: MapViewportState,
+  grid: ElevationGridData,
+  shader: RasterShaderConfig,
+  divergingDiff = false
+): void {
+  const [x1, y1] = lonLatToScreen([grid.bbox.minLon, grid.bbox.maxLat], vp);
+  const [x2, y2] = lonLatToScreen([grid.bbox.maxLon, grid.bbox.minLat], vp);
+  const drawW = x2 - x1;
+  const drawH = y2 - y1;
+  if (drawW <= 0.5 || drawH <= 0.5) return;
+  if (x2 < 0 || y2 < 0 || x1 > vp.width || y1 > vp.height) return;
+
+  const cacheKey = `${shader.mode}|${shader.azimuth}|${shader.altitude}|${shader.zFactor}|${shader.minElevationM}|${shader.maxElevationM}|${divergingDiff ? 'diff' : 'std'}`;
+  let cached = elevationGridCanvasCache.get(grid);
+  if (!cached || cached.key !== cacheKey) {
+    const shadedCanvas = renderElevationGridToCanvas(grid, shader, { divergingDiff });
+    cached = { key: cacheKey, canvas: shadedCanvas };
+    elevationGridCanvasCache.set(grid, cached);
+  }
+
+  ctx.imageSmoothingEnabled = drawW > grid.cols * 2;
+  ctx.drawImage(cached.canvas, x1, y1, drawW, drawH);
+}
 
 function renderTerrainRasterLayer(
   ctx: CanvasRenderingContext2D,
@@ -449,7 +490,12 @@ export function renderMapScene(
         }
       }
     } else if (layer.kind === 'raster' && layer.rasterShader) {
-      renderTerrainRasterLayer(ctx, vp, layer.rasterShader, opts.highRes ? 2 : 4);
+      if (layer.elevationGrid) {
+        const isDiff = Boolean(layer.metadata?.['Comparison Operation']?.includes('Difference'));
+        renderElevationGridLayer(ctx, vp, layer.elevationGrid, layer.rasterShader, isDiff);
+      } else {
+        renderTerrainRasterLayer(ctx, vp, layer.rasterShader, opts.highRes ? 2 : 4);
+      }
     } else if (layer.kind === 'vector' && layer.features) {
       const sym = layer.symbology;
       for (const feature of layer.features) {
@@ -477,7 +523,7 @@ export function renderMapScene(
             ctx.save();
             ctx.globalAlpha = layer.opacity * style.fillOpacity;
             ctx.fillStyle = isSelected ? '#facc15' : style.fillColor;
-            ctx.fill();
+            ctx.fill('evenodd');
             ctx.restore();
           }
 

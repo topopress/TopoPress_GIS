@@ -1,6 +1,7 @@
 import React from 'react';
 import {
   Activity,
+  ArrowUpDown,
   Box,
   CircleDot,
   Compass,
@@ -43,6 +44,7 @@ interface ToolbarProps {
   onImportFile: () => void;
   onOpenOnlineCatalog: () => void;
   onOpenContourModal: () => void;
+  onOpenTerrainCompare: () => void;
   onOpenPrintComposer: () => void;
   onOpenExportDialog: () => void;
   onOpenWebViewer: () => void;
@@ -93,6 +95,7 @@ export const Toolbar: React.FC<ToolbarProps> = ({
   onImportFile,
   onOpenOnlineCatalog,
   onOpenContourModal,
+  onOpenTerrainCompare,
   onOpenPrintComposer,
   onOpenExportDialog,
   onOpenWebViewer,
@@ -112,7 +115,7 @@ export const Toolbar: React.FC<ToolbarProps> = ({
         {/* Project & I/O Toolbar */}
         {toolbars.project && (
           <>
-            <ToolBtn title="Import Vector / Raster File (GeoJSON, KML, GPX, CSV)" onClick={onImportFile}>
+            <ToolBtn title="Import Vector or DEM File (GeoJSON, KML, KMZ, GPX, GeoTIFF, ASC, XYZ)" onClick={onImportFile}>
               <FolderOpen className="w-3.5 h-3.5" />
               <span className="hidden 2xl:inline">Import</span>
             </ToolBtn>
@@ -195,13 +198,17 @@ export const Toolbar: React.FC<ToolbarProps> = ({
             <ToolBtn active={activeTool === 'measure-area'} title="Measure Area (Shift+M)" onClick={() => onSelectTool('measure-area')}>
               <SquareDashed className="w-3.5 h-3.5" />
             </ToolBtn>
-            <ToolBtn active={activeTool === 'elevation-profile'} title="Elevation Profile / Line-of-Sight (L)" onClick={() => onSelectTool('elevation-profile')}>
+            <ToolBtn active={activeTool === 'elevation-profile'} title="Terrain Elevation Profile (L)" onClick={() => onSelectTool('elevation-profile')}>
               <Activity className="w-3.5 h-3.5 text-amber-500" />
-              <span className="hidden 2xl:inline">LOS Profile</span>
+              <span className="hidden 2xl:inline">Terrain Profile</span>
             </ToolBtn>
             <ToolBtn title="USGS 1m 3DEP Contour Generator (Ctrl+Shift+C)" onClick={onOpenContourModal}>
               <Mountain className="w-3.5 h-3.5 text-emerald-500" />
               <span>3DEP Contours</span>
+            </ToolBtn>
+            <ToolBtn title="Terrain Comparison — Combine Multiple DEM Elevation Grids (Min / Max / Diff)" onClick={onOpenTerrainCompare}>
+              <ArrowUpDown className="w-3.5 h-3.5 text-sky-500" />
+              <span>DEM Compare</span>
             </ToolBtn>
             <ToolBtn
               title="Buffer active/selected vector layer (+150m)"

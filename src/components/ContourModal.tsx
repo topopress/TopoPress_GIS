@@ -1,14 +1,19 @@
-import React, { useState } from 'react';
-import { Mountain, SquareDashed, X } from 'lucide-react';
-import type { BBox, ContourRequest, GISLayer } from '../gis/types';
+import React, { useEffect, useMemo, useState } from 'react';
+import { Mountain, Pentagon, SquareDashed, X } from 'lucide-react';
+import type { BBox, ContourRequest, CropPolygonMask, GISLayer } from '../gis/types';
 import { generateContours3DEP } from '../gis/elevation';
+import { extractCropMaskOptions } from '../gis/polygonCrop';
 
 interface ContourModalProps {
+  layers: GISLayer[];
+  selectedFeatureIds: Set<string>;
   currentViewBBox: BBox;
   drawnBBox: BBox | null;
   offlineMode: boolean;
   defaultUnit?: 'm' | 'ft';
+  initialCropMaskId?: string | null;
   onRequestDrawBBox: () => void;
+  onRequestDrawCropPolygon: () => void;
   onAddContourLayer: (layer: GISLayer, summary: string) => void;
   onClose: () => void;
 }
@@ -17,15 +22,57 @@ const METRIC_PRESETS: number[] = [1, 2, 5, 10, 20, 50];
 const IMPERIAL_PRESETS: number[] = [2, 5, 10, 20, 40, 100];
 
 export const ContourModal: React.FC<ContourModalProps> = ({
+  layers,
+  selectedFeatureIds,
   currentViewBBox,
   drawnBBox,
   offlineMode,
   defaultUnit = 'm',
+  initialCropMaskId,
   onRequestDrawBBox,
+  onRequestDrawCropPolygon,
   onAddContourLayer,
   onClose,
 }) => {
-  const [extentMode, setExtentMode] = useState<'view' | 'drawn'>(drawnBBox ? 'drawn' : 'view');
+  const cropMaskOptions = useMemo<CropPolygonMask[]>(
+    () => extractCropMaskOptions(layers, selectedFeatureIds),
+    [layers, selectedFeatureIds]
+  );
+
+  const [selectedCropId, setSelectedCropId] = useState<string>(() => {
+    if (initialCropMaskId && cropMaskOptions.some((o) => o.id === initialCropMaskId)) {
+      return initialCropMaskId;
+    }
+    if (cropMaskOptions.some((o) => o.id === 'selected-polygons')) {
+      return 'selected-polygons';
+    }
+    return cropMaskOptions[0]?.id ?? '';
+  });
+
+  const [extentMode, setExtentMode] = useState<'view' | 'drawn' | 'polygon'>(() => {
+    if (initialCropMaskId && cropMaskOptions.some((o) => o.id === initialCropMaskId)) {
+      return 'polygon';
+    }
+    if (drawnBBox) return 'drawn';
+    if (cropMaskOptions.some((o) => o.id === 'selected-polygons')) return 'polygon';
+    return 'view';
+  });
+
+  useEffect(() => {
+    if (initialCropMaskId && cropMaskOptions.some((o) => o.id === initialCropMaskId)) {
+      setSelectedCropId(initialCropMaskId);
+      setExtentMode('polygon');
+    }
+  }, [initialCropMaskId, cropMaskOptions]);
+
+  const activeCropMask = useMemo<CropPolygonMask | null>(
+    () =>
+      extentMode === 'polygon'
+        ? cropMaskOptions.find((o) => o.id === selectedCropId) ?? null
+        : null,
+    [extentMode, cropMaskOptions, selectedCropId]
+  );
+
   const [intervalUnit, setIntervalUnit] = useState<'m' | 'ft'>(defaultUnit);
   const [intervalValue, setIntervalValue] = useState<number>(defaultUnit === 'ft' ? 20 : 10);
   const [indexEvery, setIndexEvery] = useState<number>(5);
@@ -39,7 +86,12 @@ export const ContourModal: React.FC<ContourModalProps> = ({
   const [running, setRunning] = useState(false);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
 
-  const activeBBox = extentMode === 'drawn' && drawnBBox ? drawnBBox : currentViewBBox;
+  const activeBBox =
+    extentMode === 'polygon' && activeCropMask
+      ? activeCropMask.bbox
+      : extentMode === 'drawn' && drawnBBox
+        ? drawnBBox
+        : currentViewBBox;
   const activePresets = intervalUnit === 'ft' ? IMPERIAL_PRESETS : METRIC_PRESETS;
 
   const applyPreset = (value: number, unit: 'm' | 'ft') => {
@@ -64,6 +116,11 @@ export const ContourModal: React.FC<ContourModalProps> = ({
     setRunning(true);
     setStatusMsg('Querying USGS 1m 3DEP elevation grid & running Marching Squares...');
     try {
+      if (extentMode === 'polygon' && !activeCropMask) {
+        setStatusMsg('Select a crop polygon or click "Draw Polygon" first.');
+        setRunning(false);
+        return;
+      }
       const req: ContourRequest = {
         bbox: activeBBox,
         intervalValue: Math.max(0.5, intervalValue),
@@ -74,6 +131,7 @@ export const ContourModal: React.FC<ContourModalProps> = ({
         layerName,
         minorColor,
         indexColor,
+        cropPolygon: activeCropMask,
       };
       const res = await generateContours3DEP(req);
       const newLayer: GISLayer = {
@@ -122,11 +180,12 @@ export const ContourModal: React.FC<ContourModalProps> = ({
           elevationSource: res.source,
           elevationRange: `${res.minM.toFixed(1)}m – ${res.maxM.toFixed(1)}m`,
           gridResolution: res.gridSize,
+          ...(activeCropMask ? { cropBoundary: activeCropMask.label } : {}),
         },
       };
       onAddContourLayer(
         newLayer,
-        `Generated ${res.features.length} contour lines (${res.source}, ${res.minM.toFixed(0)}m–${res.maxM.toFixed(0)}m)`
+        `Generated ${res.features.length} contour lines${activeCropMask ? ` cropped to "${activeCropMask.label}"` : ''} (${res.source}, ${res.minM.toFixed(0)}m–${res.maxM.toFixed(0)}m)`
       );
       onClose();
     } catch (err) {
@@ -156,12 +215,12 @@ export const ContourModal: React.FC<ContourModalProps> = ({
         </div>
 
         <div className="p-4 space-y-4 text-xs">
-          {/* Bounding Box Selection */}
+          {/* Bounding Box / Crop Polygon Selection */}
           <div className="space-y-2">
             <label className="block font-medium text-slate-700 dark:text-slate-200">
-              Extraction Extent
+              Extraction Extent / Crop Boundary
             </label>
-            <div className="grid grid-cols-2 gap-2">
+            <div className="grid grid-cols-3 gap-2">
               <button
                 type="button"
                 onClick={() => setExtentMode('view')}
@@ -171,8 +230,8 @@ export const ContourModal: React.FC<ContourModalProps> = ({
                     : 'border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-300'
                 }`}
               >
-                <div className="font-semibold">Current Map View</div>
-                <div className="text-[10.5px] opacity-75">Use active viewport bbox</div>
+                <div className="font-semibold">Map View</div>
+                <div className="text-[10px] opacity-75">Active viewport</div>
               </button>
               <button
                 type="button"
@@ -180,21 +239,77 @@ export const ContourModal: React.FC<ContourModalProps> = ({
                   setExtentMode('drawn');
                   onRequestDrawBBox();
                 }}
-                className={`p-2 rounded border text-left transition-colors flex items-start justify-between ${
+                className={`p-2 rounded border text-left transition-colors flex items-start justify-between gap-1 ${
                   extentMode === 'drawn'
                     ? 'border-emerald-500 bg-emerald-50 dark:bg-emerald-950/40 text-emerald-800 dark:text-emerald-200'
                     : 'border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-300'
                 }`}
               >
                 <div>
-                  <div className="font-semibold">Draw Rectangle on Map</div>
-                  <div className="text-[10.5px] opacity-75">
-                    {drawnBBox ? 'Custom box ready' : 'Click to drag bbox'}
+                  <div className="font-semibold">Draw Box</div>
+                  <div className="text-[10px] opacity-75">
+                    {drawnBBox ? 'Box ready' : 'Drag rectangle'}
                   </div>
                 </div>
-                <SquareDashed className="w-4 h-4 shrink-0 mt-0.5" />
+                <SquareDashed className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+              </button>
+              <button
+                type="button"
+                onClick={() => setExtentMode('polygon')}
+                className={`p-2 rounded border text-left transition-colors flex items-start justify-between gap-1 ${
+                  extentMode === 'polygon'
+                    ? 'border-emerald-500 bg-emerald-50 dark:bg-emerald-950/40 text-emerald-800 dark:text-emerald-200'
+                    : 'border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-300'
+                }`}
+              >
+                <div>
+                  <div className="font-semibold">Crop Polygon</div>
+                  <div className="text-[10px] opacity-75">
+                    {cropMaskOptions.length > 0 ? `${cropMaskOptions.length} avail.` : 'Draw or load'}
+                  </div>
+                </div>
+                <Pentagon className="w-3.5 h-3.5 shrink-0 mt-0.5" />
               </button>
             </div>
+
+            {extentMode === 'polygon' && (
+              <div className="p-2 rounded bg-slate-100 dark:bg-slate-900/90 border border-slate-200 dark:border-slate-800 space-y-1.5">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[11px] font-medium text-slate-700 dark:text-slate-200">
+                    Polygon Crop Line
+                  </span>
+                  <button
+                    type="button"
+                    onClick={onRequestDrawCropPolygon}
+                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded border border-emerald-500/40 bg-emerald-500/10 text-[10.5px] font-medium text-emerald-700 dark:text-emerald-300 hover:bg-emerald-500/20"
+                  >
+                    <Pentagon className="w-3 h-3" />
+                    Draw Crop Polygon on Map
+                  </button>
+                </div>
+                <select
+                  value={selectedCropId}
+                  onChange={(e) => setSelectedCropId(e.target.value)}
+                  className="w-full px-2 py-1.5 rounded bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 text-xs"
+                >
+                  {cropMaskOptions.length === 0 ? (
+                    <option value="">No polygon layers loaded — click Draw Crop Polygon</option>
+                  ) : (
+                    cropMaskOptions.map((opt) => (
+                      <option key={opt.id} value={opt.id}>
+                        {opt.label}
+                      </option>
+                    ))
+                  )}
+                </select>
+                {activeCropMask && (
+                  <div className="text-[10.5px] text-emerald-700 dark:text-emerald-300">
+                    Contours will only be generated inside &ldquo;{activeCropMask.label}&rdquo; and clipped cleanly to its boundary.
+                  </div>
+                )}
+              </div>
+            )}
+
             <div className="px-2.5 py-1.5 rounded bg-slate-100 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 font-mono tabular-nums text-[11px] text-slate-600 dark:text-slate-400">
               W {activeBBox.minLon.toFixed(4)}° · S {activeBBox.minLat.toFixed(4)}° · E{' '}
               {activeBBox.maxLon.toFixed(4)}° · N {activeBBox.maxLat.toFixed(4)}°

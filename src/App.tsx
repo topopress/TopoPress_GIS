@@ -41,24 +41,33 @@ import {
   layersToKML,
   layerToCSVWKT,
   layerToGeoJSON,
+  parseImportedKMZFile,
   parseImportedVectorFile,
   triggerBrowserDownload,
 } from './gis/formats';
 import { MenuBar, type MenuGroupSpec } from './components/MenuBar';
 import { Toolbar } from './components/Toolbar';
 import { LayerPanel, type LayerExportFormat } from './components/LayerPanel';
-import { InspectorPanel } from './components/InspectorPanel';
+import { InspectorPanel, type InspectorTab } from './components/InspectorPanel';
 import { AttributeTableDock } from './components/AttributeTableDock';
 import { MapCanvas2D } from './components/MapCanvas2D';
 import { TerrainViewport3D } from './components/TerrainViewport3D';
 import { ContourModal } from './components/ContourModal';
 import { OnlineLayersModal } from './components/OnlineLayersModal';
 import { PrintComposerModal } from './components/PrintComposerModal';
-import { ExportDialogModal } from './components/ExportDialogModal';
+import { ExportDialogModal, type ExportFormatId } from './components/ExportDialogModal';
 import { SettingsModal } from './components/SettingsModal';
 import { WebViewerModal } from './components/WebViewerModal';
 import { LayerPropertiesModal } from './components/LayerPropertiesModal';
 import { TerrainProfileModal } from './components/TerrainProfileModal';
+import { FeatureIdentifyPopup } from './components/FeatureIdentifyPopup';
+import { TerrainCompareModal, type CompareSessionEntry } from './components/TerrainCompareModal';
+import {
+  createDEMLayerFromGrid,
+  elevationGridToASCIIGrid,
+  elevationGridToGeoTIFFBlob,
+  parseDEMFile,
+} from './gis/demCompare';
 
 const SETTINGS_STORAGE_KEY = 'topopress-gis-settings-v1';
 
@@ -115,14 +124,25 @@ export default function App() {
   const [profilePoints, setProfilePoints] = useState<ProfilePoint[]>([]);
   const [hoveredProfilePoint, setHoveredProfilePoint] = useState<ProfileSample | null>(null);
   const [profileSourceLabel, setProfileSourceLabel] = useState<string>('USGS 3DEP 1m DEM');
+  const [profileLoading, setProfileLoading] = useState(false);
   const [showProfileWindow, setShowProfileWindow] = useState(false);
   const [contourDrawnBBox, setContourDrawnBBox] = useState<BBox | null>(null);
   const [failedTilesCount, setFailedTilesCount] = useState(0);
   const [toast, setToast] = useState<string | null>(null);
+  const [inspectorTabRequest, setInspectorTabRequest] = useState<{
+    tab: InspectorTab;
+    nonce: number;
+  } | null>(null);
+  const [showIdentifyPopup, setShowIdentifyPopup] = useState(false);
 
   // Modals
   const [propertiesLayerId, setPropertiesLayerId] = useState<string | null>(null);
   const [showContourModal, setShowContourModal] = useState(false);
+  const [showTerrainCompareModal, setShowTerrainCompareModal] = useState(false);
+  const [compareSessionEntries, setCompareSessionEntries] = useState<CompareSessionEntry[]>([]);
+  const [cropDrawReturnTo, setCropDrawReturnTo] = useState<'compare' | 'contour' | 'export' | null>(null);
+  const [exportReturnFormat, setExportReturnFormat] = useState<ExportFormatId>('jpg-jgw');
+  const [pendingCropMaskId, setPendingCropMaskId] = useState<string | null>(null);
   const [showOnlineModal, setShowOnlineModal] = useState(false);
   const [showPrintModal, setShowPrintModal] = useState(false);
   const [exportModalTab, setExportModalTab] = useState<'formats' | 'web' | null>(null);
@@ -133,6 +153,7 @@ export default function App() {
   const fileInputRef = useRef<HTMLInputElement>(null);
   const projectInputRef = useRef<HTMLInputElement>(null);
   const canvasExportRef = useRef<HTMLCanvasElement | null>(null);
+  const profileAbortRef = useRef<AbortController | null>(null);
   const [resizingSide, setResizingSide] = useState<'left' | 'right' | null>(null);
 
   const startPanelResize = useCallback(
@@ -351,6 +372,76 @@ export default function App() {
   };
 
   const handleAddFeature = (layerId: string, feature: GeoFeature) => {
+    // If the user is drawing a polygon crop boundary for Terrain Compare or Contours, save it
+    // to a dedicated "Crop Boundaries" layer and bounce right back into the terrain dialog.
+    if (cropDrawReturnTo && feature.geometry.type === 'Polygon') {
+      const returnTarget = cropDrawReturnTo;
+      const existingCropLayer = layers.find(
+        (l) => l.kind === 'vector' && l.geometryType === 'Polygon' && l.name === 'Crop Boundaries'
+      );
+      const count = (existingCropLayer?.features?.length ?? 0) + 1;
+      const cropFeature: GeoFeature = {
+        ...feature,
+        properties: {
+          ...feature.properties,
+          name: `Crop Boundary ${count}`,
+        },
+      };
+
+      if (existingCropLayer) {
+        commitLayers((prev) =>
+          prev.map((l) =>
+            l.id === existingCropLayer.id
+              ? { ...l, visible: true, features: [...(l.features ?? []), cropFeature] }
+              : l
+          )
+        );
+        setActiveLayerId(existingCropLayer.id);
+      } else {
+        const cropLayer: GISLayer = {
+          id: `crop-bounds-${Date.now()}`,
+          name: 'Crop Boundaries',
+          kind: 'vector',
+          group: 'Analysis Outputs',
+          visible: true,
+          opacity: 0.95,
+          blendMode: 'source-over',
+          crs: settings.defaultCrs,
+          format: 'Crop Polygon',
+          geometryType: 'Polygon',
+          features: [cropFeature],
+          symbology: {
+            mode: 'single',
+            strokeColor: '#10b981',
+            fillColor: '#10b981',
+            fillOpacity: 0.12,
+            strokeWidth: 2.5,
+            pointRadius: 5,
+            lineDash: [7, 4],
+            labelField: 'name',
+            showLabels: true,
+            rules: [],
+          },
+        };
+        commitLayers((prev) => [cropLayer, ...prev]);
+        setActiveLayerId(cropLayer.id);
+      }
+
+      setSelectedFeatureIds(new Set([cropFeature.id]));
+      setPendingCropMaskId('selected-polygons');
+      setCropDrawReturnTo(null);
+      setActiveTool('pan');
+      if (returnTarget === 'compare') {
+        setShowTerrainCompareModal(true);
+      } else if (returnTarget === 'contour') {
+        setShowContourModal(true);
+      } else {
+        setExportModalTab('formats');
+      }
+      notify(`Created "${String(cropFeature.properties.name)}" and applied as crop line`);
+      return;
+    }
+
     const hasExisting = layerId !== '' && layers.some((l) => l.id === layerId);
     if (hasExisting) {
       commitLayers((prev) =>
@@ -590,23 +681,73 @@ export default function App() {
     }
   };
 
-  // File Import handler (GeoJSON, KML, GPX, CSV/WKT)
-  const handleLocalFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
-    const reader = new FileReader();
-    reader.onload = () => {
-      try {
-        const layer = parseImportedVectorFile(file.name, String(reader.result));
-        commitLayers((prev) => [layer, ...prev]);
-        setActiveLayerId(layer.id);
-        notify(`Imported "${file.name}" (${layer.features?.length ?? 0} features, ${layer.format})`);
-      } catch (err) {
-        notify(`Import error: ${err instanceof Error ? err.message : 'Unsupported syntax'}`);
-      }
-    };
-    reader.readAsText(file);
+  // File Import handler (Vector: GeoJSON, KML, KMZ, GPX, CSV/WKT + DEM Rasters: GeoTIFF, ASC, DEM, XYZ)
+  const handleLocalFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const files = e.target.files ? Array.from(e.target.files) : [];
     e.target.value = '';
+    if (files.length === 0) return;
+
+    const importedLayers: GISLayer[] = [];
+    const errors: string[] = [];
+    const demExts = new Set(['tif', 'tiff', 'geotiff', 'asc', 'grd', 'dem', 'xyz', 'txt']);
+
+    for (const file of files) {
+      try {
+        const lower = file.name.toLowerCase();
+        const ext = lower.split('.').pop() ?? '';
+        if (demExts.has(ext)) {
+          const grid = await parseDEMFile(file, 'auto', currentViewBBox);
+          const cleanName = file.name.replace(/\.[^.]+$/, '');
+          importedLayers.push(
+            createDEMLayerFromGrid(cleanName, `${ext.toUpperCase()} DEM`, grid, 'hypsometric', 'Imported DEMs')
+          );
+        } else {
+          const layer = lower.endsWith('.kmz')
+            ? await parseImportedKMZFile(file.name, await file.arrayBuffer())
+            : parseImportedVectorFile(file.name, await file.text());
+          importedLayers.push(layer);
+        }
+      } catch (err) {
+        errors.push(`${file.name}: ${err instanceof Error ? err.message : 'Unsupported syntax'}`);
+      }
+    }
+
+    if (importedLayers.length > 0) {
+      commitLayers((prev) => [...importedLayers, ...prev]);
+      const first = importedLayers[0];
+      setActiveLayerId(first.id);
+
+      // Zoom cleanly if georeferenced DEM(s) were imported
+      const geoDem = importedLayers.find((l) => l.elevationGrid?.georeferenced && l.bounds);
+      if (geoDem?.bounds) {
+        fitToBBox(geoDem.bounds);
+      }
+
+      if (importedLayers.length === 1) {
+        if (first.elevationGrid) {
+          notify(
+            `Imported DEM "${first.name}" (${first.elevationGrid.cols}×${first.elevationGrid.rows} cells, ${first.format})`
+          );
+        } else {
+          const fieldSet = new Set<string>();
+          (first.features ?? []).forEach((f) => {
+            Object.keys(f.properties).forEach((k) => fieldSet.add(k));
+          });
+          const featCount = first.features?.length ?? 0;
+          const attrNote =
+            fieldSet.size > 0 ? `, ${fieldSet.size} attribute${fieldSet.size === 1 ? '' : 's'}` : '';
+          notify(
+            `Imported "${first.name}" (${featCount} feature${featCount === 1 ? '' : 's'}${attrNote}, ${first.format})`
+          );
+        }
+      } else {
+        notify(`Imported ${importedLayers.length} layers (${importedLayers.map((l) => l.name).join(', ')})`);
+      }
+    }
+
+    if (errors.length > 0) {
+      notify(`Import error: ${errors[0]}`);
+    }
   };
 
   // Save/Open TopoPress Project JSON
@@ -697,9 +838,19 @@ export default function App() {
           `${slug}.csv`
         );
         notify(`Exported "${layer.name}" as CSV / WKT`);
+      } else if (format === 'geotiff-dem' && layer.elevationGrid) {
+        const outUnit = settings.units === 'imperial' ? 'ft' : 'm';
+        const blob = elevationGridToGeoTIFFBlob(layer.elevationGrid, outUnit);
+        triggerBrowserDownload(blob, `${slug}_${outUnit}.tif`);
+        notify(`Exported "${layer.name}" as 32-bit Float GeoTIFF (${outUnit})`);
+      } else if (format === 'ascii-dem' && layer.elevationGrid) {
+        const outUnit = settings.units === 'imperial' ? 'ft' : 'm';
+        const ascii = elevationGridToASCIIGrid(layer.elevationGrid, outUnit);
+        triggerBrowserDownload(new Blob([ascii], { type: 'text/plain;charset=utf-8' }), `${slug}_${outUnit}.asc`);
+        notify(`Exported "${layer.name}" as ESRI ASCII Grid (${outUnit})`);
       }
     },
-    [layers, notify]
+    [layers, notify, settings.units]
   );
 
   // Save Terrain Profile stations (Start, Placed Points, End) as a permanent Point vector layer
@@ -772,6 +923,9 @@ export default function App() {
   }, [profileSamples, profilePoints, settings.defaultCrs, commitLayers, notify]);
 
   const handleClearProfile = useCallback(() => {
+    profileAbortRef.current?.abort();
+    profileAbortRef.current = null;
+    setProfileLoading(false);
     setProfileLine(null);
     setProfileSamples([]);
     setProfilePoints([]);
@@ -784,6 +938,11 @@ export default function App() {
     const onKeyDown = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement | null;
       if (target && ['INPUT', 'TEXTAREA', 'SELECT'].includes(target.tagName)) return;
+
+      if (e.key === 'Escape') {
+        setShowIdentifyPopup(false);
+        return;
+      }
 
       const parts: string[] = [];
       if (e.ctrlKey || e.metaKey) parts.push('Ctrl');
@@ -987,13 +1146,15 @@ export default function App() {
           id: 'r-hillshade',
           label: 'Apply Hillshade Shader',
           onClick: () => {
-            const dem = layers.find((l) => l.kind === 'raster');
+            const dem =
+              (activeLayer?.kind === 'raster' ? activeLayer : null) ??
+              layers.find((l) => l.kind === 'raster');
             if (dem?.rasterShader) {
               handleUpdateLayer(dem.id, { rasterShader: { ...dem.rasterShader, mode: 'hillshade' } });
               setActiveLayerId(dem.id);
               notify('Terrain shader set to Multidirectional Hillshade');
             } else {
-              notify('Add a raster elevation layer first via Layer → Add Online Layer');
+              notify('Load a DEM or add a raster elevation layer first');
             }
           },
         },
@@ -1001,13 +1162,15 @@ export default function App() {
           id: 'r-hypso',
           label: 'Apply Hypsometric Relief Tint',
           onClick: () => {
-            const dem = layers.find((l) => l.kind === 'raster');
+            const dem =
+              (activeLayer?.kind === 'raster' ? activeLayer : null) ??
+              layers.find((l) => l.kind === 'raster');
             if (dem?.rasterShader) {
               handleUpdateLayer(dem.id, { rasterShader: { ...dem.rasterShader, mode: 'hypsometric' } });
               setActiveLayerId(dem.id);
               notify('Terrain shader set to Hypsometric Relief');
             } else {
-              notify('Add a raster elevation layer first via Layer → Add Online Layer');
+              notify('Load a DEM or add a raster elevation layer first');
             }
           },
         },
@@ -1015,13 +1178,15 @@ export default function App() {
           id: 'r-slope',
           label: 'Compute Slope Gradient (Degrees)',
           onClick: () => {
-            const dem = layers.find((l) => l.kind === 'raster');
+            const dem =
+              (activeLayer?.kind === 'raster' ? activeLayer : null) ??
+              layers.find((l) => l.kind === 'raster');
             if (dem?.rasterShader) {
               handleUpdateLayer(dem.id, { rasterShader: { ...dem.rasterShader, mode: 'slope' } });
               setActiveLayerId(dem.id);
               notify('Terrain shader set to Slope Analysis');
             } else {
-              notify('Add a raster elevation layer first via Layer → Add Online Layer');
+              notify('Load a DEM or add a raster elevation layer first');
             }
           },
         },
@@ -1029,15 +1194,23 @@ export default function App() {
           id: 'r-aspect',
           label: 'Compute Aspect Compass Orientation',
           onClick: () => {
-            const dem = layers.find((l) => l.kind === 'raster');
+            const dem =
+              (activeLayer?.kind === 'raster' ? activeLayer : null) ??
+              layers.find((l) => l.kind === 'raster');
             if (dem?.rasterShader) {
               handleUpdateLayer(dem.id, { rasterShader: { ...dem.rasterShader, mode: 'aspect' } });
               setActiveLayerId(dem.id);
               notify('Terrain shader set to Aspect Orientation');
             } else {
-              notify('Add a raster elevation layer first via Layer → Add Online Layer');
+              notify('Load a DEM or add a raster elevation layer first');
             }
           },
+        },
+        { id: 'div-r1', label: '', divider: true },
+        {
+          id: 'r-compare-dems',
+          label: 'Terrain Comparison (Multi-DEM Min / Max / Diff)...',
+          onClick: () => setShowTerrainCompareModal(true),
         },
       ],
     },
@@ -1046,6 +1219,11 @@ export default function App() {
       label: 'Terrain',
       items: [
         {
+          id: 't-compare-dems',
+          label: 'Terrain Comparison (Multi-DEM Min / Max Grid)...',
+          onClick: () => setShowTerrainCompareModal(true),
+        },
+        {
           id: 't-contours',
           label: 'USGS 1m 3DEP Contour Generator...',
           shortcut: 'Ctrl+Shift+C',
@@ -1053,7 +1231,7 @@ export default function App() {
         },
         {
           id: 't-profile',
-          label: 'Elevation Profile / Line-of-Sight Tool',
+          label: 'Terrain Elevation Profile Tool',
           shortcut: 'L',
           onClick: () => setActiveTool('elevation-profile'),
         },
@@ -1126,11 +1304,12 @@ export default function App() {
 
   return (
     <div className="h-screen w-screen flex flex-col overflow-hidden bg-slate-100 dark:bg-[#0c1015] text-slate-900 dark:text-slate-100">
-      {/* Hidden native file inputs for local vector & project imports */}
+      {/* Hidden native file inputs for local vector, DEM & project imports */}
       <input
         ref={fileInputRef}
         type="file"
-        accept=".geojson,.json,.kml,.gpx,.csv,.tsv"
+        multiple
+        accept=".geojson,.json,.kml,.kmz,.gpx,.csv,.tsv,.tif,.tiff,.geotiff,.asc,.grd,.dem,.xyz,.txt"
         onChange={handleLocalFileChange}
         className="hidden"
       />
@@ -1167,6 +1346,7 @@ export default function App() {
         onImportFile={() => fileInputRef.current?.click()}
         onOpenOnlineCatalog={() => setShowOnlineModal(true)}
         onOpenContourModal={() => setShowContourModal(true)}
+        onOpenTerrainCompare={() => setShowTerrainCompareModal(true)}
         onOpenPrintComposer={() => setShowPrintModal(true)}
         onOpenExportDialog={() => setExportModalTab('formats')}
         onOpenWebViewer={() =>
@@ -1290,33 +1470,54 @@ export default function App() {
                   onSelectFeatures={(ids, lyrId) => {
                     setSelectedFeatureIds(new Set(ids));
                     if (lyrId) setActiveLayerId(lyrId);
+                    if (activeTool === 'identify') {
+                      setShowIdentifyPopup(ids.length > 0);
+                      if (ids.length > 0 && settings.docks.rightInspector) {
+                        setInspectorTabRequest((prev) => ({
+                          tab: 'feature',
+                          nonce: (prev?.nonce ?? 0) + 1,
+                        }));
+                      }
+                    } else if (ids.length > 0 && activeTool === 'select' && settings.docks.rightInspector) {
+                      setInspectorTabRequest((prev) => ({
+                        tab: 'feature',
+                        nonce: (prev?.nonce ?? 0) + 1,
+                      }));
+                    }
                   }}
                   onAddFeature={handleAddFeature}
                   onUpdateFeatureVertex={handleUpdateFeatureVertex}
                   onSplitLineAt={handleSplitLineAt}
                   onProfileLineComplete={(start, end) => {
+                    profileAbortRef.current?.abort();
+                    const controller = new AbortController();
+                    profileAbortRef.current = controller;
+
                     setProfileLine([start, end]);
                     setProfilePoints([]);
                     setHoveredProfilePoint(null);
                     setShowProfileWindow(false);
+                    setProfileLoading(true);
                     setActiveTool('pan');
-                    notify('Sampling live USGS 3DEP elevation profile...');
-                    computeElevationProfileLive(start, end, 96, settings.offlineMode).then(
-                      ({ samples, source }) => {
-                        setProfileSamples(samples);
-                        setProfileSourceLabel(
-                          source === 'USGS-3DEP-1m-Live'
-                            ? 'USGS 3DEP 1m DEM'
-                            : 'Offline Terrain Fallback'
-                        );
-                        setShowProfileWindow(true);
-                        notify(
-                          source === 'USGS-3DEP-1m-Live'
-                            ? 'Loaded live USGS 3DEP 1m DEM profile & line-of-sight'
-                            : 'Loaded terrain profile (offline fallback)'
-                        );
-                      }
-                    );
+
+                    computeElevationProfileLive(
+                      start,
+                      end,
+                      80,
+                      settings.offlineMode,
+                      controller.signal
+                    ).then(({ samples, source, resolutionLabel }) => {
+                      if (controller.signal.aborted) return;
+                      setProfileLoading(false);
+                      setProfileSamples(samples);
+                      setProfileSourceLabel(resolutionLabel);
+                      setShowProfileWindow(true);
+                      notify(
+                        source === 'USGS-3DEP-1m-Live'
+                          ? `Loaded live ${resolutionLabel} terrain profile`
+                          : 'Loaded terrain profile (offline fallback)'
+                      );
+                    });
                   }}
                   onContourBBoxComplete={(bbox) => {
                     setContourDrawnBBox(bbox);
@@ -1353,11 +1554,17 @@ export default function App() {
               </div>
             )}
 
-            {/* Subtle Action Toast */}
-            {toast && (
-              <div className="absolute bottom-3 left-1/2 -translate-x-1/2 z-20 px-3.5 py-1.5 rounded bg-slate-900/95 text-slate-100 border border-emerald-500/60 text-xs font-medium shadow-lg">
-                {toast}
+            {/* Subtle Action Toast / Profile Sampling Indicator */}
+            {profileLoading ? (
+              <div className="absolute bottom-3 left-1/2 -translate-x-1/2 z-20 px-3.5 py-1.5 rounded bg-slate-900/95 text-slate-100 border border-sky-500/60 text-xs font-medium shadow-lg flex items-center gap-2">
+                <span>Sampling live USGS 3DEP 1m DEM along profile line...</span>
               </div>
+            ) : (
+              toast && (
+                <div className="absolute bottom-3 left-1/2 -translate-x-1/2 z-20 px-3.5 py-1.5 rounded bg-slate-900/95 text-slate-100 border border-emerald-500/60 text-xs font-medium shadow-lg">
+                  {toast}
+                </div>
+              )
             )}
           </div>
 
@@ -1394,6 +1601,7 @@ export default function App() {
               width={settings.docks.rightInspectorWidth}
               activeLayer={activeLayer}
               selectedFeature={selectedFeatureInfo}
+              requestedTab={inspectorTabRequest}
               bookmarks={bookmarks}
               profileSamples={profileSamples}
               units={settings.units}
@@ -1410,6 +1618,13 @@ export default function App() {
               onStartProfileTool={() => setActiveTool('elevation-profile')}
               onOpenProfileWindow={() => setShowProfileWindow(true)}
               onClearProfile={handleClearProfile}
+              onOpenAttributeTable={() => {
+                if (selectedFeatureInfo?.layer.id) {
+                  setAttributeLayerId(selectedFeatureInfo.layer.id);
+                  setActiveLayerId(selectedFeatureInfo.layer.id);
+                }
+                setSettings((s) => ({ ...s, docks: { ...s.docks, bottomAttributes: true } }));
+              }}
               onVectorOp={handleVectorOp}
               onToggleOffline={() => setSettings((s) => ({ ...s, offlineMode: !s.offlineMode }))}
               onCollapse={() =>
@@ -1480,7 +1695,7 @@ export default function App() {
         </div>
       </footer>
 
-      {/* Floating Draggable Terrain LOS Profile Popup Window */}
+      {/* Floating Draggable Terrain Elevation Profile Popup Window */}
       {showProfileWindow && profileSamples.length >= 2 && (
         <TerrainProfileModal
           projectName={projectName}
@@ -1511,6 +1726,22 @@ export default function App() {
         />
       )}
 
+      {/* Floating Draggable Feature Identify Popup (works even when Inspector is collapsed) */}
+      {showIdentifyPopup && selectedFeatureInfo && (
+        <FeatureIdentifyPopup
+          layer={selectedFeatureInfo.layer}
+          feature={selectedFeatureInfo.feature}
+          units={settings.units}
+          crs={settings.defaultCrs}
+          onOpenAttributeTable={() => {
+            setAttributeLayerId(selectedFeatureInfo.layer.id);
+            setActiveLayerId(selectedFeatureInfo.layer.id);
+            setSettings((s) => ({ ...s, docks: { ...s.docks, bottomAttributes: true } }));
+          }}
+          onClose={() => setShowIdentifyPopup(false)}
+        />
+      )}
+
       {/* Layer Properties Modal (opened via Layer Right-Click Menu) */}
       {propertiesLayerId &&
         (() => {
@@ -1536,22 +1767,69 @@ export default function App() {
       {/* Modals */}
       {showContourModal && (
         <ContourModal
+          layers={layers}
+          selectedFeatureIds={selectedFeatureIds}
           currentViewBBox={currentViewBBox}
           drawnBBox={contourDrawnBBox}
           offlineMode={settings.offlineMode}
           defaultUnit={settings.units === 'imperial' ? 'ft' : 'm'}
+          initialCropMaskId={pendingCropMaskId}
           onRequestDrawBBox={() => {
             setShowContourModal(false);
             setActiveTool('contour-bbox');
             notify('Drag a rectangle on the 2D map to set the 3DEP contour area');
           }}
+          onRequestDrawCropPolygon={() => {
+            setShowContourModal(false);
+            setCropDrawReturnTo('contour');
+            setViewportMode((m) => (m === '3d' ? '2d' : m));
+            setActiveTool('draw-polygon');
+            notify('Click vertices on the 2D map to draw your crop polygon, then double-click to finish');
+          }}
           onAddContourLayer={(layer, summary) => {
             commitLayers((prev) => [layer, ...prev]);
             setActiveLayerId(layer.id);
             setContourDrawnBBox(null);
+            setPendingCropMaskId(null);
             notify(summary);
           }}
-          onClose={() => setShowContourModal(false)}
+          onClose={() => {
+            setShowContourModal(false);
+            setPendingCropMaskId(null);
+          }}
+        />
+      )}
+
+      {showTerrainCompareModal && (
+        <TerrainCompareModal
+          layers={layers}
+          selectedFeatureIds={selectedFeatureIds}
+          currentViewBBox={currentViewBBox}
+          units={settings.units}
+          offlineMode={settings.offlineMode}
+          initialCropMaskId={pendingCropMaskId}
+          persistedEntries={compareSessionEntries}
+          onPersistEntries={setCompareSessionEntries}
+          onRequestDrawCropPolygon={() => {
+            setShowTerrainCompareModal(false);
+            setCropDrawReturnTo('compare');
+            setViewportMode((m) => (m === '3d' ? '2d' : m));
+            setActiveTool('draw-polygon');
+            notify('Click vertices on the 2D map to draw your crop polygon, then double-click to finish');
+          }}
+          onAddLayers={(newLayers, zoomToBBox, toastMsg) => {
+            if (newLayers.length === 0) return;
+            commitLayers((prev) => [...newLayers, ...prev]);
+            setActiveLayerId(newLayers[0].id);
+            if (zoomToBBox) {
+              fitToBBox(zoomToBBox);
+            }
+            if (toastMsg) notify(toastMsg);
+          }}
+          onClose={() => {
+            setShowTerrainCompareModal(false);
+            setPendingCropMaskId(null);
+          }}
         />
       )}
 
@@ -1583,17 +1861,35 @@ export default function App() {
         <ExportDialogModal
           projectName={projectName}
           layers={layers}
+          selectedFeatureIds={selectedFeatureIds}
           center={center}
           zoom={zoom}
           bbox={currentViewBBox}
           crs={settings.defaultCrs}
+          units={settings.units}
+          isDarkTheme={settings.theme === 'dark'}
+          offlineMode={settings.offlineMode}
           canvasExportRef={canvasExportRef}
           initialTab={exportModalTab}
+          initialFormat={exportReturnFormat}
+          initialCropMaskId={pendingCropMaskId}
+          onRequestDrawCropPolygon={(currentFormat) => {
+            setExportReturnFormat(currentFormat);
+            setExportModalTab(null);
+            setCropDrawReturnTo('export');
+            setViewportMode((m) => (m === '3d' ? '2d' : m));
+            setActiveTool('draw-polygon');
+            notify('Click vertices on the 2D map to draw your raster export crop polygon, then double-click to finish');
+          }}
           onPreviewInWebViewer={(manifest) => {
             setExportModalTab(null);
+            setPendingCropMaskId(null);
             setWebViewerManifest(manifest);
           }}
-          onClose={() => setExportModalTab(null)}
+          onClose={() => {
+            setExportModalTab(null);
+            setPendingCropMaskId(null);
+          }}
         />
       )}
 
