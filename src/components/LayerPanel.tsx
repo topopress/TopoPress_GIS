@@ -25,6 +25,7 @@ import type { BlendMode, GISLayer } from '../gis/types';
 export type LayerExportFormat =
   | 'geojson'
   | 'gpkg'
+  | 'dxf'
   | 'kml'
   | 'kmz'
   | 'csv-wkt'
@@ -47,7 +48,8 @@ interface LayerPanelProps {
   onZoomToLayer: (id: string) => void;
   onEditLayerProperties: (id: string) => void;
   onExportLayer: (id: string, format: LayerExportFormat) => void;
-  onExportMultipleLayers: (ids: string[], format: 'kmz' | 'gpkg' | 'kml' | 'geojson' | 'csv-wkt' | 'dialog') => void;
+  onExportMultipleLayers: (ids: string[], format: 'kmz' | 'gpkg' | 'dxf' | 'kml' | 'geojson' | 'csv-wkt' | 'dialog') => void;
+  onGenerateContoursFromDEM?: (id: string) => void;
   onOpenAttributeTable: (id: string) => void;
   onOpenOnlineCatalog: () => void;
   onImportFile: () => void;
@@ -78,6 +80,7 @@ export const LayerPanel: React.FC<LayerPanelProps> = ({
   onEditLayerProperties,
   onExportLayer,
   onExportMultipleLayers,
+  onGenerateContoursFromDEM,
   onOpenAttributeTable,
   onOpenOnlineCatalog,
   onImportFile,
@@ -503,7 +506,7 @@ export const LayerPanel: React.FC<LayerPanelProps> = ({
                 {selectedVectorLayers.length === 1 ? 'layer' : 'layers'} ·{' '}
                 {selectedVectorFeatureCount.toLocaleString()} feat (merged attributes)
               </div>
-              <div className="grid grid-cols-2 gap-1">
+              <div className="grid grid-cols-3 gap-1">
                 <button
                   type="button"
                   onClick={() =>
@@ -512,9 +515,9 @@ export const LayerPanel: React.FC<LayerPanelProps> = ({
                       'kmz'
                     )
                   }
-                  className="px-2 py-1 text-[11px] font-semibold rounded bg-emerald-600 hover:bg-emerald-500 text-white flex items-center justify-center gap-1 transition-colors"
+                  className="px-1.5 py-1 text-[11px] font-semibold rounded bg-emerald-600 hover:bg-emerald-500 text-white flex items-center justify-center gap-1 transition-colors"
                 >
-                  <Download className="w-3 h-3" />
+                  <Download className="w-3 h-3 shrink-0" />
                   <span>KMZ</span>
                 </button>
                 <button
@@ -525,11 +528,26 @@ export const LayerPanel: React.FC<LayerPanelProps> = ({
                       'gpkg'
                     )
                   }
-                  className="px-2 py-1 text-[11px] font-semibold rounded bg-emerald-600 hover:bg-emerald-500 text-white flex items-center justify-center gap-1 transition-colors"
+                  className="px-1.5 py-1 text-[11px] font-semibold rounded bg-emerald-600 hover:bg-emerald-500 text-white flex items-center justify-center gap-1 transition-colors"
                 >
-                  <Download className="w-3 h-3" />
-                  <span>GeoPackage</span>
+                  <Download className="w-3 h-3 shrink-0" />
+                  <span>GPKG</span>
                 </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    onExportMultipleLayers(
+                      selectedVectorLayers.map((l) => l.id),
+                      'dxf'
+                    )
+                  }
+                  className="px-1.5 py-1 text-[11px] font-semibold rounded bg-emerald-600 hover:bg-emerald-500 text-white flex items-center justify-center gap-1 transition-colors"
+                >
+                  <Download className="w-3 h-3 shrink-0" />
+                  <span>DXF</span>
+                </button>
+              </div>
+              <div className="grid grid-cols-2 gap-1">
                 <button
                   type="button"
                   onClick={() =>
@@ -558,7 +576,7 @@ export const LayerPanel: React.FC<LayerPanelProps> = ({
             </>
           ) : (
             <div className="text-[10.5px] text-slate-600 dark:text-slate-400">
-              Select vector layers (Points, Lines, Polygons) to export them combined into one KMZ or GeoPackage.
+              Select vector layers (Points, Lines, Polygons, Contours) to export them combined into one KMZ, GeoPackage, or DXF.
             </div>
           )}
         </div>
@@ -683,6 +701,20 @@ export const LayerPanel: React.FC<LayerPanelProps> = ({
                   <span>Open Attribute Table</span>
                 </button>
               )}
+
+              {contextLayer.elevationGrid && onGenerateContoursFromDEM && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    onGenerateContoursFromDEM(contextLayer.id);
+                    setContextMenu(null);
+                  }}
+                  className="w-full px-3 py-1.5 flex items-center gap-2 text-left hover:bg-emerald-600 hover:text-white transition-colors"
+                >
+                  <Mountain className="w-3.5 h-3.5 shrink-0 text-emerald-600 dark:text-emerald-400" />
+                  <span>Generate Contours from DEM...</span>
+                </button>
+              )}
             </>
           )}
 
@@ -740,6 +772,19 @@ export const LayerPanel: React.FC<LayerPanelProps> = ({
                         className="w-full px-2.5 py-1 text-left rounded text-[11px] hover:bg-emerald-600 hover:text-white"
                       >
                         Combined GeoPackage (.gpkg)
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          onExportMultipleLayers(
+                            selectedVectorLayers.map((l) => l.id),
+                            'dxf'
+                          );
+                          setContextMenu(null);
+                        }}
+                        className="w-full px-2.5 py-1 text-left rounded text-[11px] hover:bg-emerald-600 hover:text-white"
+                      >
+                        Combined AutoCAD DXF (.dxf)
                       </button>
                       <button
                         type="button"
@@ -820,6 +865,16 @@ export const LayerPanel: React.FC<LayerPanelProps> = ({
                       className="w-full px-2.5 py-1 text-left rounded text-[11px] hover:bg-emerald-600 hover:text-white"
                     >
                       OGC GeoPackage (.gpkg)
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        onExportLayer(contextLayer.id, 'dxf');
+                        setContextMenu(null);
+                      }}
+                      className="w-full px-2.5 py-1 text-left rounded text-[11px] hover:bg-emerald-600 hover:text-white"
+                    >
+                      AutoCAD DXF (.dxf)
                     </button>
                     <button
                       type="button"

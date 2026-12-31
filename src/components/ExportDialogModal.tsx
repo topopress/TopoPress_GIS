@@ -1,7 +1,7 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import JSZip from 'jszip';
 import { jsPDF } from 'jspdf';
-import { AlertTriangle, Compass, Download, Globe, Link2, Package, Pentagon, Unlink2, X } from 'lucide-react';
+import { AlertTriangle, Compass, Download, Globe, Info, Link2, Package, Pentagon, Unlink2, X } from 'lucide-react';
 import type {
   BBox,
   CropPolygonMask,
@@ -30,19 +30,29 @@ import {
   MAX_MBTILES_TILES,
   type MBTilesTileFormat,
 } from '../gis/mbtiles';
-import { lonLatToTilePixel, metersPerPixel, tilePixelToLonLat } from '../gis/crs';
+import { exportLayersToDXF } from '../gis/dxfExporter';
+import { BUILTIN_CRS_LIST, lonLatToTilePixel, metersPerPixel, tilePixelToLonLat } from '../gis/crs';
 import { getViewportBBox, lonLatToScreen, renderMapScene } from '../gis/mapRenderer';
 import { haversineDistanceM } from '../gis/geoprocessing';
 import { extractCropMaskOptions } from '../gis/polygonCrop';
+import {
+  exportTiledJpegRaster,
+  MAX_JPEG_DIM,
+  type TiledJpegExportProgress,
+} from '../gis/streamingJpegExport';
 
 const FT_PER_M = 3.280839895;
-const MAX_IMAGE_DIM = 8192;
-const MAX_IMAGE_PIXELS = 33_554_432; // ~33 MP safe browser canvas ceiling
+const MAX_PNG_DIM = 16_384;
+const MAX_PNG_PIXELS = 67_108_864; // ~67 MP safe single-canvas PNG ceiling
+const SINGLE_CANVAS_FAST_DIM = 4096;
+const SINGLE_CANVAS_FAST_PIXELS = 16_777_216;
 const MAX_DEM_DIM = 512;
+const DIRECT_DOWNLOAD_BLOB_THRESHOLD = 200 * 1024 * 1024; // 200 MB: stream direct files instead of duplicating in JSZip
 
 export type ExportFormatId =
   | 'kmz'
   | 'gpkg'
+  | 'dxf'
   | 'mbtiles'
   | 'geotiff'
   | 'jpg-jgw'
@@ -111,8 +121,15 @@ export const ExportDialogModal: React.FC<ExportDialogModalProps> = ({
   const [resMode, setResMode] = useState<ResolutionMode>('pixel-size');
   const [lockSquare, setLockSquare] = useState<boolean>(true);
   const [transparentOutsideCrop, setTransparentOutsideCrop] = useState<boolean>(true);
+  const [jpegQuality, setJpegQuality] = useState<number>(90);
+  const [packageRasterAsZip, setPackageRasterAsZip] = useState<boolean>(true);
+  const [dxfInclude3D, setDxfInclude3D] = useState<boolean>(true);
+  const [dxfIncludeLabels, setDxfIncludeLabels] = useState<boolean>(true);
+  const [dxfCrs, setDxfCrs] = useState<string>(crs);
   const [status, setStatus] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const [jpegProgress, setJpegProgress] = useState<TiledJpegExportProgress | null>(null);
+  const exportAbortRef = useRef<AbortController | null>(null);
 
   const allVectorLayers = useMemo(
     () => layers.filter((l) => l.kind === 'vector' && (l.features?.length ?? 0) > 0),
@@ -143,7 +160,8 @@ export const ExportDialogModal: React.FC<ExportDialogModalProps> = ({
     [chosenVectorLayers]
   );
 
-  const isVectorExportFormat = format === 'kmz' || format === 'gpkg' || format === 'geojson';
+  const isVectorExportFormat =
+    format === 'kmz' || format === 'gpkg' || format === 'geojson' || format === 'dxf';
 
   // Polygon crop boundary options (selected polygons, polygon layers, individual features)
   const cropMaskOptions = useMemo<CropPolygonMask[]>(
@@ -240,17 +258,30 @@ export const ExportDialogModal: React.FC<ExportDialogModalProps> = ({
     [exportBBox, mbtilesMaxZoom, unitFactor]
   );
 
-  // Compute exact requested & safe clamped output pixel dimensions + effective ground pixel size
+  const usePngAlphaForRaster = Boolean(
+    (format === 'jpg-jgw' || format === 'geotiff') && effectiveCropMask && transparentOutsideCrop
+  );
+
+  // Compute exact requested & clamped output pixel dimensions + effective ground pixel size.
+  // JPG + JGW supports the full JPEG specification maximum (65,535 × 65,535 px) via strip streaming!
   const resolutionPlan = useMemo(() => {
-    const maxDim = isDemFormat ? MAX_DEM_DIM : MAX_IMAGE_DIM;
-    const maxPixels = isDemFormat ? MAX_DEM_DIM * MAX_DEM_DIM : MAX_IMAGE_PIXELS;
+    const maxDim = isDemFormat
+      ? MAX_DEM_DIM
+      : usePngAlphaForRaster
+        ? MAX_PNG_DIM
+        : MAX_JPEG_DIM;
+    const maxPixels = isDemFormat
+      ? MAX_DEM_DIM * MAX_DEM_DIM
+      : usePngAlphaForRaster
+        ? MAX_PNG_PIXELS
+        : MAX_JPEG_DIM * MAX_JPEG_DIM;
 
     let reqW = viewCssW;
     let reqH = viewCssH;
 
     if (resMode === 'pixel-size') {
-      const pxX = Math.max(0.01, Number(pixelSizeXInput) || screenPxSize);
-      const pxY = Math.max(0.01, Number(lockSquare ? pixelSizeXInput : pixelSizeYInput) || pxX);
+      const pxX = Math.max(0.001, Number(pixelSizeXInput) || screenPxSize);
+      const pxY = Math.max(0.001, Number(lockSquare ? pixelSizeXInput : pixelSizeYInput) || pxX);
       reqW = Math.max(2, Math.round(extentWUnits / pxX));
       reqH = Math.max(2, Math.round(extentHUnits / pxY));
     } else {
@@ -264,19 +295,25 @@ export const ExportDialogModal: React.FC<ExportDialogModalProps> = ({
 
     if (outW > maxDim || outH > maxDim) {
       const s = maxDim / Math.max(outW, outH);
-      outW = Math.max(2, Math.round(outW * s));
-      outH = Math.max(2, Math.round(outH * s));
+      outW = Math.max(2, Math.min(maxDim, Math.round(outW * s)));
+      outH = Math.max(2, Math.min(maxDim, Math.round(outH * s)));
       clamped = true;
     }
     if (outW * outH > maxPixels) {
       const s = Math.sqrt(maxPixels / (outW * outH));
-      outW = Math.max(2, Math.round(outW * s));
-      outH = Math.max(2, Math.round(outH * s));
+      outW = Math.max(2, Math.min(maxDim, Math.round(outW * s)));
+      outH = Math.max(2, Math.min(maxDim, Math.round(outH * s)));
       clamped = true;
     }
 
     const effPxX = extentWUnits / outW;
     const effPxY = extentHUnits / outH;
+    const usesStreamingEncoder =
+      !isDemFormat &&
+      !usePngAlphaForRaster &&
+      (outW > SINGLE_CANVAS_FAST_DIM ||
+        outH > SINGLE_CANVAS_FAST_DIM ||
+        outW * outH > SINGLE_CANVAS_FAST_PIXELS);
 
     return {
       reqW,
@@ -289,9 +326,12 @@ export const ExportDialogModal: React.FC<ExportDialogModalProps> = ({
       effPxY,
       effMetersX: effPxX / unitFactor,
       effMetersY: effPxY / unitFactor,
+      usesStreamingEncoder,
+      megapixels: (outW * outH) / 1_000_000,
     };
   }, [
     isDemFormat,
+    usePngAlphaForRaster,
     resMode,
     pixelSizeXInput,
     pixelSizeYInput,
@@ -343,13 +383,19 @@ export const ExportDialogModal: React.FC<ExportDialogModalProps> = ({
     setPixelSizeYInput(txt);
   };
 
-  const applyDimPreset = (targetW: number) => {
+  const applyDimPreset = (targetLongSide: number) => {
     setResMode('dimensions');
-    setDimWInput(String(targetW));
-    setDimHInput(String(Math.max(2, Math.round(targetW * (extentHUnits / extentWUnits)))));
+    if (extentWUnits >= extentHUnits) {
+      setDimWInput(String(targetLongSide));
+      setDimHInput(String(Math.max(2, Math.round(targetLongSide * (extentHUnits / extentWUnits)))));
+    } else {
+      setDimHInput(String(targetLongSide));
+      setDimWInput(String(Math.max(2, Math.round(targetLongSide * (extentWUnits / extentHUnits)))));
+    }
   };
 
-  const pixelPresets = units === 'imperial' ? [1, 2, 5, 10, 25, 50] : [0.5, 1, 2, 5, 10, 25];
+  const pixelPresets =
+    units === 'imperial' ? [0.5, 1, 2, 5, 10, 25] : [0.25, 0.5, 1, 2, 5, 10];
 
   const safeSlug = projectName.toLowerCase().replace(/[^a-z0-9]+/g, '-') || 'topopress-project';
   const manifest = buildWebProjectManifest(projectName, crs, center, zoom, exportBBox, layers);
@@ -371,9 +417,9 @@ export const ExportDialogModal: React.FC<ExportDialogModalProps> = ({
     const mercSpanY = Math.max(1e-9, se0.y - nw0.y);
     const mercAspect = mercSpanY / mercSpanX;
 
-    const renderW = Math.min(MAX_IMAGE_DIM, outW);
-    const clampedIsoH = Math.max(2, Math.min(MAX_IMAGE_DIM, Math.round(renderW * mercAspect)));
-    const exportZoom = Math.max(2, Math.min(21, Math.log2(renderW / mercSpanX)));
+    const renderW = Math.min(MAX_PNG_DIM, outW);
+    const clampedIsoH = Math.max(2, Math.min(MAX_PNG_DIM, Math.round(renderW * mercAspect)));
+    const exportZoom = Math.max(2, Math.log2(renderW / mercSpanX));
     const exportCenter = tilePixelToLonLat((nw0.x + se0.x) / 2, (nw0.y + se0.y) / 2, 0);
     const renderVp = { center: exportCenter, zoom: exportZoom, width: renderW, height: clampedIsoH };
 
@@ -519,60 +565,127 @@ export const ExportDialogModal: React.FC<ExportDialogModalProps> = ({
         setStatus(
           `Exported OGC GeoPackage ${safeSlug}.gpkg (${res.featureCount} features · ${res.layerCount} ${res.layerCount === 1 ? 'layer' : 'layers'} · ${res.geometryTypes.join(' + ')} · ${res.fieldCount} merged columns)`
         );
-      } else if (format === 'jpg-jgw' || format === 'geotiff') {
-        const { outW, outH, effPxX, effPxY, effMetersX, effMetersY } = resolutionPlan;
-        const usePngAlpha = Boolean(effectiveCropMask && transparentOutsideCrop);
-        const rendered = await renderCustomResolutionRaster(
-          outW,
-          outH,
-          effectiveCropMask,
-          usePngAlpha
+      } else if (format === 'dxf') {
+        if (chosenVectorLayers.length === 0) {
+          setStatus('Select at least one vector or contour layer with features to export.');
+          return;
+        }
+        const res = exportLayersToDXF(chosenVectorLayers, {
+          crs: dxfCrs,
+          units,
+          include3DElevation: dxfInclude3D,
+          includeLabels: dxfIncludeLabels,
+        });
+        triggerBrowserDownload(res.blob, `${safeSlug}.dxf`);
+        setStatus(
+          `Exported AutoCAD DXF ${safeSlug}.dxf (${res.entityCount.toLocaleString()} CAD entities across ${res.cadLayerNames.length} CAD layers · ${res.crs}${dxfInclude3D ? ` · 3D Z (${res.zUnit})` : ' · 2D'})`
         );
-        const zip = new JSZip();
+      } else if (format === 'jpg-jgw' || format === 'geotiff') {
+        const { outW, outH, effPxX, effPxY, effMetersX, effMetersY, usesStreamingEncoder } =
+          resolutionPlan;
+        const usePngAlpha = Boolean(effectiveCropMask && transparentOutsideCrop);
         const worldText = generateWorldFileText(outW, outH, exportBBox);
+        const prjText =
+          `GEOGCS["WGS 84",DATUM["WGS_1984",SPHEROID["WGS 84",6378137,298.257223563]],PRIMEM["Greenwich",0],UNIT["degree",0.0174532925199433]]`;
         const imgExt = usePngAlpha ? 'png' : 'jpg';
         const worldExt = usePngAlpha ? 'pgw' : 'jgw';
-        const dataUrl = usePngAlpha
-          ? rendered.toDataURL('image/png')
-          : rendered.toDataURL('image/jpeg', 0.94);
-        const b64 = dataUrl.split(',')[1];
-        if (b64) {
-          zip.file(`${safeSlug}.${imgExt}`, b64, { base64: true });
+
+        let imageBlob: Blob;
+
+        if (!usePngAlpha && usesStreamingEncoder) {
+          const abortCtrl = new AbortController();
+          exportAbortRef.current = abortCtrl;
+          imageBlob = await exportTiledJpegRaster({
+            outW,
+            outH,
+            exportBBox,
+            layers,
+            crs,
+            units,
+            isDarkTheme,
+            offlineMode,
+            cropMask: effectiveCropMask,
+            quality: jpegQuality,
+            signal: abortCtrl.signal,
+            onProgress: (p) => setJpegProgress(p),
+          });
+        } else {
+          const rendered = await renderCustomResolutionRaster(
+            outW,
+            outH,
+            effectiveCropMask,
+            usePngAlpha
+          );
+          imageBlob = await new Promise<Blob>((resolve, reject) => {
+            rendered.toBlob(
+              (b) => (b ? resolve(b) : reject(new Error('Failed to encode raster image.'))),
+              usePngAlpha ? 'image/png' : 'image/jpeg',
+              usePngAlpha ? undefined : jpegQuality / 100
+            );
+          });
         }
-        zip.file(`${safeSlug}.${worldExt}`, worldText);
-        zip.file(
-          `${safeSlug}.prj`,
-          `GEOGCS["WGS 84",DATUM["WGS_1984",SPHEROID["WGS 84",6378137,298.257223563]],PRIMEM["Greenwich",0],UNIT["degree",0.0174532925199433]]`
-        );
-        if (format === 'geotiff') {
-          zip.file(
-            'geotiff-metadata.json',
-            JSON.stringify(
-              {
-                crs,
-                bbox: exportBBox,
-                widthPx: outW,
-                heightPx: outH,
-                pixelSizeX: Number(effPxX.toFixed(4)),
-                pixelSizeY: Number(effPxY.toFixed(4)),
-                units: unitLabel,
-                pixelSizeMetersX: Number(effMetersX.toFixed(4)),
-                pixelSizeMetersY: Number(effMetersY.toFixed(4)),
-                croppedTo: effectiveCropMask?.label ?? null,
-                transparentNoData: usePngAlpha,
-                adapter: 'GDAL/COG Ready',
-              },
-              null,
-              2
-            )
+
+        const sizeMb =
+          imageBlob.size >= 1024 * 1024
+            ? `${(imageBlob.size / (1024 * 1024)).toFixed(1)} MB`
+            : `${Math.max(1, Math.round(imageBlob.size / 1024))} KB`;
+
+        const forceDirect =
+          !packageRasterAsZip ||
+          (format === 'jpg-jgw' && imageBlob.size > DIRECT_DOWNLOAD_BLOB_THRESHOLD);
+
+        if (forceDirect && format === 'jpg-jgw') {
+          triggerBrowserDownload(imageBlob, `${safeSlug}.${imgExt}`);
+          await new Promise((r) => setTimeout(r, 180));
+          triggerBrowserDownload(
+            new Blob([worldText], { type: 'text/plain;charset=utf-8' }),
+            `${safeSlug}.${worldExt}`
+          );
+          await new Promise((r) => setTimeout(r, 180));
+          triggerBrowserDownload(
+            new Blob([prjText], { type: 'text/plain;charset=utf-8' }),
+            `${safeSlug}.prj`
+          );
+          const cropNote = effectiveCropMask ? ` · cropped to "${effectiveCropMask.label}"` : '';
+          setStatus(
+            `Exported ${safeSlug}.${imgExt} (${sizeMb}) + .${worldExt} + .prj (${outW.toLocaleString()}×${outH.toLocaleString()} px · ${formatSmartNumber(effPxX)} ${unitLabel} × ${formatSmartNumber(effPxY)} ${unitLabel}/px${cropNote})`
+          );
+        } else {
+          const zip = new JSZip();
+          zip.file(`${safeSlug}.${imgExt}`, imageBlob, { compression: 'STORE' });
+          zip.file(`${safeSlug}.${worldExt}`, worldText);
+          zip.file(`${safeSlug}.prj`, prjText);
+          if (format === 'geotiff') {
+            zip.file(
+              'geotiff-metadata.json',
+              JSON.stringify(
+                {
+                  crs,
+                  bbox: exportBBox,
+                  widthPx: outW,
+                  heightPx: outH,
+                  pixelSizeX: Number(effPxX.toFixed(4)),
+                  pixelSizeY: Number(effPxY.toFixed(4)),
+                  units: unitLabel,
+                  pixelSizeMetersX: Number(effMetersX.toFixed(4)),
+                  pixelSizeMetersY: Number(effMetersY.toFixed(4)),
+                  croppedTo: effectiveCropMask?.label ?? null,
+                  transparentNoData: usePngAlpha,
+                  jpegQuality: usePngAlpha ? null : jpegQuality,
+                  adapter: 'GDAL/COG Ready',
+                },
+                null,
+                2
+              )
+            );
+          }
+          const blob = await zip.generateAsync({ type: 'blob', compression: 'STORE' });
+          triggerBrowserDownload(blob, `${safeSlug}-${format}.zip`);
+          const cropNote = effectiveCropMask ? ` · cropped to "${effectiveCropMask.label}"` : '';
+          setStatus(
+            `Exported georeferenced ${imgExt.toUpperCase()} (${sizeMb}) + .${worldExt} + .prj (${outW.toLocaleString()}×${outH.toLocaleString()} px · ${formatSmartNumber(effPxX)} ${unitLabel} × ${formatSmartNumber(effPxY)} ${unitLabel}/px${cropNote})`
           );
         }
-        const blob = await zip.generateAsync({ type: 'blob' });
-        triggerBrowserDownload(blob, `${safeSlug}-${format}.zip`);
-        const cropNote = effectiveCropMask ? ` · cropped to "${effectiveCropMask.label}"` : '';
-        setStatus(
-          `Exported georeferenced ${imgExt.toUpperCase()} + .${worldExt} + .prj (${outW.toLocaleString()}×${outH.toLocaleString()} px · ${formatSmartNumber(effPxX)} ${unitLabel} × ${formatSmartNumber(effPxY)} ${unitLabel}/px${cropNote})`
-        );
       } else if (format === 'mbtiles') {
         setMbtilesProgress({ done: 0, total: mbtilesEstimate.totalTiles, z: mbtilesMinZoom });
         const { blob, tileCount, minZoom, maxZoom } = await exportSingleMBTilesBlob({
@@ -624,6 +737,8 @@ export const ExportDialogModal: React.FC<ExportDialogModalProps> = ({
     } catch (err) {
       setStatus(`Export error: ${err instanceof Error ? err.message : 'Unable to complete export'}`);
     } finally {
+      exportAbortRef.current = null;
+      setJpegProgress(null);
       setMbtilesProgress(null);
       setBusy(false);
     }
@@ -705,6 +820,7 @@ export const ExportDialogModal: React.FC<ExportDialogModalProps> = ({
                   { id: 'geotiff', title: 'GeoTIFF / COG Bundle', sub: 'GDAL-ready georef metadata' },
                   { id: 'kmz', title: 'Google Earth KMZ (.kmz)', sub: 'Combined layers & merged schema' },
                   { id: 'gpkg', title: 'OGC GeoPackage (.gpkg)', sub: 'Mixed geometries + merged SQLite' },
+                  { id: 'dxf', title: 'AutoCAD DXF (.dxf)', sub: '3D CAD vectors, contours & labels' },
                   { id: 'mbtiles', title: 'MBTiles (.mbtiles)', sub: 'Single SQLite 3 tile archive' },
                   { id: 'geojson', title: 'GeoJSON (RFC 7946)', sub: 'Combined vector layers' },
                   { id: 'ascii-dem', title: 'ESRI ASCII DEM (.asc)', sub: '3DEP elevation grid' },
@@ -826,6 +942,55 @@ export const ExportDialogModal: React.FC<ExportDialogModalProps> = ({
                     {mergedVectorPreview.columns.length === 1 ? 'column' : 'columns'}
                   </div>
                 )}
+
+                {format === 'dxf' && (
+                  <div className="pt-2.5 border-t border-slate-200 dark:border-slate-800 space-y-2">
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 items-center">
+                      <label className="space-y-1">
+                        <span className="text-[10.5px] font-medium text-slate-600 dark:text-slate-400">
+                          DXF Coordinate System (X / Y)
+                        </span>
+                        <select
+                          value={dxfCrs}
+                          onChange={(e) => setDxfCrs(e.target.value)}
+                          className="w-full px-2 py-1 rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-[11px] text-slate-900 dark:text-slate-100"
+                        >
+                          {BUILTIN_CRS_LIST.map((def) => (
+                            <option key={def.code} value={def.code}>
+                              {def.code} — {def.name} ({def.units})
+                            </option>
+                          ))}
+                        </select>
+                      </label>
+                      <div className="text-[10.5px] text-slate-500 dark:text-slate-400 pt-3">
+                        Contours split automatically into <span className="font-mono">_INDEX</span> and{' '}
+                        <span className="font-mono">_INTERMEDIATE</span> CAD layers with AutoCAD colors.
+                      </div>
+                    </div>
+                    <div className="flex flex-wrap gap-4 pt-0.5">
+                      <label className="flex items-center gap-2 text-[11px] text-slate-700 dark:text-slate-300 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={dxfInclude3D}
+                          onChange={(e) => setDxfInclude3D(e.target.checked)}
+                          className="accent-emerald-600"
+                        />
+                        <span>
+                          Include 3D Z elevations ({units === 'imperial' || dxfCrs === 'EPSG:2284' ? 'ft' : 'm'})
+                        </span>
+                      </label>
+                      <label className="flex items-center gap-2 text-[11px] text-slate-700 dark:text-slate-300 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={dxfIncludeLabels}
+                          onChange={(e) => setDxfIncludeLabels(e.target.checked)}
+                          className="accent-emerald-600"
+                        />
+                        <span>Include elevation &amp; feature TEXT labels</span>
+                      </label>
+                    </div>
+                  </div>
+                )}
               </div>
             )}
 
@@ -941,7 +1106,7 @@ export const ExportDialogModal: React.FC<ExportDialogModalProps> = ({
                         <div className="relative">
                           <input
                             type="number"
-                            min={0.05}
+                            min={0.01}
                             step="any"
                             value={pixelSizeXInput}
                             onChange={(e) => handlePixelSizeXChange(e.target.value)}
@@ -977,7 +1142,7 @@ export const ExportDialogModal: React.FC<ExportDialogModalProps> = ({
                         <div className="relative">
                           <input
                             type="number"
-                            min={0.05}
+                            min={0.01}
                             step="any"
                             value={lockSquare ? pixelSizeXInput : pixelSizeYInput}
                             onChange={(e) => handlePixelSizeYChange(e.target.value)}
@@ -1071,14 +1236,25 @@ export const ExportDialogModal: React.FC<ExportDialogModalProps> = ({
 
                     <div className="flex flex-wrap items-center gap-1.5">
                       <span className="text-[10.5px] text-slate-500 dark:text-slate-400 mr-0.5">Presets:</span>
-                      {(isDemFormat ? [64, 128, 256, 512] : [1024, 2048, 4096, 6144]).map((w) => (
+                      {(isDemFormat
+                        ? [64, 128, 256, 512]
+                        : usePngAlphaForRaster
+                          ? [2048, 4096, 8192, 16384]
+                          : [2048, 4096, 8192, 16384, 32768, MAX_JPEG_DIM]
+                      ).map((w) => (
                         <button
                           key={w}
                           type="button"
                           onClick={() => applyDimPreset(w)}
-                          className="px-2 py-0.5 rounded font-mono text-[10.5px] border bg-white dark:bg-slate-950 border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-300 hover:border-emerald-500"
+                          className={`px-2 py-0.5 rounded font-mono text-[10.5px] border transition-colors ${
+                            w === MAX_JPEG_DIM
+                              ? 'bg-emerald-50 dark:bg-emerald-950/40 border-emerald-500/60 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-100 dark:hover:bg-emerald-900/50'
+                              : 'bg-white dark:bg-slate-950 border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-300 hover:border-emerald-500'
+                          }`}
                         >
-                          {w} {isDemFormat ? 'cols' : 'px'}
+                          {w === MAX_JPEG_DIM
+                            ? `Max JPG (${MAX_JPEG_DIM.toLocaleString()}px)`
+                            : `${w.toLocaleString()} ${isDemFormat ? 'cols' : 'px'}`}
                         </button>
                       ))}
                       {!isDemFormat && (
@@ -1094,6 +1270,38 @@ export const ExportDialogModal: React.FC<ExportDialogModalProps> = ({
                   </div>
                 )}
 
+                {/* JPEG Quality & Packaging Controls */}
+                {!isDemFormat && !usePngAlphaForRaster && (
+                  <div className="pt-2 border-t border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-3 text-[11px]">
+                    <label className="flex items-center gap-2 text-slate-700 dark:text-slate-300">
+                      <span className="font-medium">JPEG Quality:</span>
+                      <input
+                        type="range"
+                        min={60}
+                        max={98}
+                        step={1}
+                        value={jpegQuality}
+                        onChange={(e) => setJpegQuality(Number(e.target.value))}
+                        className="w-24 accent-emerald-600"
+                      />
+                      <span className="font-mono tabular-nums w-8 text-right font-semibold">
+                        {jpegQuality}%
+                      </span>
+                    </label>
+                    {format === 'jpg-jgw' && (
+                      <label className="flex items-center gap-1.5 text-slate-600 dark:text-slate-300 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={packageRasterAsZip}
+                          onChange={(e) => setPackageRasterAsZip(e.target.checked)}
+                          className="accent-emerald-600"
+                        />
+                        <span>Bundle into .zip (uncheck for direct .jpg + .jgw + .prj files)</span>
+                      </label>
+                    )}
+                  </div>
+                )}
+
                 {/* Live Computed Output Summary */}
                 <div className="pt-2 border-t border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono tabular-nums">
                   <span className="text-slate-700 dark:text-slate-200">
@@ -1105,7 +1313,11 @@ export const ExportDialogModal: React.FC<ExportDialogModalProps> = ({
                     {!isDemFormat && (
                       <span className="text-slate-500 dark:text-slate-400">
                         {' '}
-                        ({((resolutionPlan.outW * resolutionPlan.outH) / 1_000_000).toFixed(2)} MP)
+                        (
+                        {resolutionPlan.megapixels >= 100
+                          ? `${Math.round(resolutionPlan.megapixels).toLocaleString()} MP`
+                          : `${resolutionPlan.megapixels.toFixed(2)} MP`}
+                        )
                       </span>
                     )}
                   </span>
@@ -1118,19 +1330,65 @@ export const ExportDialogModal: React.FC<ExportDialogModalProps> = ({
                   </span>
                 </div>
 
+                {!isDemFormat && resolutionPlan.usesStreamingEncoder && !resolutionPlan.clamped && (
+                  <div className="flex items-start gap-2 p-2 rounded bg-sky-50 dark:bg-sky-950/35 border border-sky-300/70 dark:border-sky-800/80 text-[11px] text-sky-900 dark:text-sky-200">
+                    <Info className="w-3.5 h-3.5 shrink-0 mt-0.5 text-sky-500" />
+                    <span>
+                      Using streaming tiled JPEG encoder (supports up to full{' '}
+                      <strong>65,535 × 65,535 px</strong> JPEG format limit without hitting browser canvas limits).
+                      {resolutionPlan.megapixels >= 150
+                        ? ' Large exports stream strip-by-strip and may take a minute or more — you can cancel anytime.'
+                        : ''}
+                    </span>
+                  </div>
+                )}
+
                 {resolutionPlan.clamped && (
                   <div className="flex items-start gap-2 p-2 rounded bg-amber-50 dark:bg-amber-950/40 border border-amber-300 dark:border-amber-800 text-[11px] text-amber-800 dark:text-amber-200">
                     <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5 text-amber-500" />
                     <span>
                       Requested {resolutionPlan.reqW.toLocaleString()}×{resolutionPlan.reqH.toLocaleString()}{' '}
-                      exceeds the {isDemFormat ? `${MAX_DEM_DIM}×${MAX_DEM_DIM} DEM grid` : `${MAX_IMAGE_DIM}px raster`} limit
-                      for this extent and was scaled to{' '}
+                      exceeds the{' '}
+                      {isDemFormat
+                        ? `${MAX_DEM_DIM}×${MAX_DEM_DIM} DEM grid`
+                        : usePngAlphaForRaster
+                          ? `${MAX_PNG_DIM.toLocaleString()}px / 67 MP transparent PNG`
+                          : `${MAX_JPEG_DIM.toLocaleString()}×${MAX_JPEG_DIM.toLocaleString()} px JPEG specification`}{' '}
+                      maximum and was scaled to{' '}
                       <strong>
                         {resolutionPlan.outW.toLocaleString()}×{resolutionPlan.outH.toLocaleString()}
                       </strong>{' '}
                       ({formatSmartNumber(resolutionPlan.effPxX)}×{formatSmartNumber(resolutionPlan.effPxY)} {unitLabel}).
-                      Zoom in closer for finer ground pixel sizes.
+                      {usePngAlphaForRaster
+                        ? ' Uncheck transparent polygon background above to export JPG + JGW up to 65,535 × 65,535 px.'
+                        : ''}
                     </span>
+                  </div>
+                )}
+
+                {jpegProgress && (
+                  <div className="space-y-1 pt-1">
+                    <div className="flex items-center justify-between text-[10.5px] font-mono text-emerald-700 dark:text-emerald-400 tabular-nums">
+                      <span>
+                        {jpegProgress.phase === 'finalizing'
+                          ? 'Finalizing JPEG & packaging...'
+                          : jpegProgress.phase === 'encoding'
+                            ? `Encoding JPEG strip ${jpegProgress.stripsDone} / ${jpegProgress.totalStrips}...`
+                            : `Rendering tile ${jpegProgress.tilesDone} / ${jpegProgress.totalTiles} (strip ${Math.min(jpegProgress.stripsDone + 1, jpegProgress.totalStrips)}/${jpegProgress.totalStrips})...`}
+                      </span>
+                      <span>
+                        {jpegProgress.percent}% ·{' '}
+                        {jpegProgress.compressedBytes >= 1024 * 1024
+                          ? `${(jpegProgress.compressedBytes / (1024 * 1024)).toFixed(1)} MB`
+                          : `${Math.max(1, Math.round(jpegProgress.compressedBytes / 1024))} KB`}
+                      </span>
+                    </div>
+                    <div className="h-1.5 w-full rounded bg-slate-200 dark:bg-slate-800 overflow-hidden">
+                      <div
+                        className="h-full bg-emerald-500 transition-all duration-150"
+                        style={{ width: `${Math.min(100, jpegProgress.percent)}%` }}
+                      />
+                    </div>
                   </div>
                 )}
               </div>
@@ -1316,13 +1574,23 @@ export const ExportDialogModal: React.FC<ExportDialogModalProps> = ({
             )}
 
             <div className="flex justify-end gap-2 pt-1">
-              <button
-                type="button"
-                onClick={onClose}
-                className="px-3 py-1.5 rounded border border-slate-300 dark:border-slate-700"
-              >
-                Close
-              </button>
+              {busy && exportAbortRef.current ? (
+                <button
+                  type="button"
+                  onClick={() => exportAbortRef.current?.abort()}
+                  className="px-3 py-1.5 rounded border border-rose-500/60 bg-rose-50 dark:bg-rose-950/40 text-rose-700 dark:text-rose-300 font-medium hover:bg-rose-100 dark:hover:bg-rose-900/50"
+                >
+                  Cancel Export
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={onClose}
+                  className="px-3 py-1.5 rounded border border-slate-300 dark:border-slate-700"
+                >
+                  Close
+                </button>
+              )}
               <button
                 type="button"
                 disabled={busy || (format === 'mbtiles' && mbtilesEstimate.exceedsLimit)}
@@ -1332,7 +1600,9 @@ export const ExportDialogModal: React.FC<ExportDialogModalProps> = ({
                 {busy
                   ? format === 'mbtiles'
                     ? 'Building .mbtiles...'
-                    : 'Rendering & Exporting...'
+                    : jpegProgress
+                      ? `Encoding JPEG (${jpegProgress.percent}%)...`
+                      : 'Rendering & Exporting...'
                   : format === 'mbtiles'
                     ? 'Export .mbtiles'
                     : `Export ${format.toUpperCase()}`}

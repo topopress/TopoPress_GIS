@@ -326,6 +326,45 @@ export async function renderTerrainOverlayCanvas(
     };
   }
 
+  // Local georeferenced RGB GeoTIFF / JPG+JGW imagery layer works fully offline
+  if (selectedLayer && selectedLayer.kind === 'raster' && selectedLayer.georeferencedImage) {
+    const gi = selectedLayer.georeferencedImage;
+    const size = 1024;
+    const canvas = document.createElement('canvas');
+    canvas.width = size;
+    canvas.height = size;
+    const ctx = canvas.getContext('2d');
+    if (ctx && gi.image && gi.width > 0 && gi.height > 0) {
+      ctx.fillStyle = '#243038';
+      ctx.fillRect(0, 0, size, size);
+
+      const lonSpan = Math.max(1e-9, demGrid.bbox.maxLon - demGrid.bbox.minLon);
+      const latSpan = Math.max(1e-9, demGrid.bbox.maxLat - demGrid.bbox.minLat);
+      const toPx = (pt: LonLat): [number, number] => [
+        ((pt[0] - demGrid.bbox.minLon) / lonSpan) * size,
+        ((demGrid.bbox.maxLat - pt[1]) / latSpan) * size,
+      ];
+
+      const [tl, tr, , bl] = gi.corners;
+      const [tlX, tlY] = toPx(tl);
+      const [trX, trY] = toPx(tr);
+      const [blX, blY] = toPx(bl);
+
+      ctx.save();
+      ctx.imageSmoothingEnabled = true;
+      ctx.imageSmoothingQuality = 'high';
+      const a = (trX - tlX) / gi.width;
+      const b = (trY - tlY) / gi.width;
+      const c = (blX - tlX) / gi.height;
+      const d = (blY - tlY) / gi.height;
+      ctx.setTransform(a, b, c, d, tlX, tlY);
+      ctx.drawImage(gi.image, 0, 0, gi.width, gi.height);
+      ctx.restore();
+
+      return { canvas, label: selectedLayer.name };
+    }
+  }
+
   if (offlineMode) return null;
 
   const size = 1024;

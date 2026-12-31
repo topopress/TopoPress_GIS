@@ -12,6 +12,7 @@
  */
 import type { BBox, ContourRequest, GeoFeature, LonLat, ProfileSample } from './types';
 import { clipSegmentToCropMask, pointInCropMask } from './polygonCrop';
+import { sampleElevationGridAt } from './demCompare';
 
 const USGS_3DEP_IMAGESERVER =
   'https://elevation.nationalmap.gov/arcgis/rest/services/3DEPElevation/ImageServer/exportImage';
@@ -810,26 +811,83 @@ function stitchSegments(segments: Array<[LonLat, LonLat]>): LonLat[][] {
 }
 
 /**
- * Marching Squares Contour Generator pulling real USGS 3DEP 1m/bare-earth DEM GeoTIFF grids.
- * Returns GeoFeature[] LineStrings with elevation_m, elevation_ft, and contour_type ('Index' | 'Intermediate').
+ * Marching Squares Contour Generator supporting:
+ * 1. Any loaded ElevationGridData (imported DEMs, Terrain Comparison outputs, Raster Calculator outputs)
+ * 2. Live USGS 3DEP 1m/bare-earth DEM GeoTIFF grids (with offline deterministic fallback)
+ * Supports polygon boundary cropping, NoData cell skipping, Chaikin smoothing, and index classification.
  */
 export async function generateContours3DEP(req: ContourRequest): Promise<{
   features: GeoFeature[];
-  source: ElevationGrid['source'];
+  source: string;
   minM: number;
   maxM: number;
   gridSize: string;
+  bounds: BBox;
 }> {
   const intervalM = req.intervalUnit === 'ft' ? req.intervalValue * 0.3048 : req.intervalValue;
-  const safeIntervalM = Math.max(0.5, intervalM);
+  const safeIntervalM = Math.max(0.05, intervalM);
 
   const cropMask = req.cropPolygon ?? null;
-  const effectiveBBox = cropMask ? cropMask.bbox : req.bbox;
+  const requestedBBox = cropMask ? cropMask.bbox : req.bbox;
 
-  // High-resolution DEM grid (112x92 fits neatly inside a single 128x128 USGS Float32 TIFF tile!)
-  const cols = 112;
-  const rows = 92;
-  const grid = await sampleElevationGrid(effectiveBBox, cols, rows, req.useLive3DEP);
+  let effectiveBBox: BBox = requestedBBox;
+  let cols = 112;
+  let rows = 92;
+  let values: Float32Array;
+  let gridMinM = Infinity;
+  let gridMaxM = -Infinity;
+  let sourceName: string;
+
+  if (req.sourceGrid) {
+    const srcGrid = req.sourceGrid;
+    const gBox = srcGrid.bbox;
+    const minLon = Math.max(requestedBBox.minLon, gBox.minLon);
+    const maxLon = Math.min(requestedBBox.maxLon, gBox.maxLon);
+    const minLat = Math.max(requestedBBox.minLat, gBox.minLat);
+    const maxLat = Math.min(requestedBBox.maxLat, gBox.maxLat);
+
+    if (maxLon <= minLon || maxLat <= minLat) {
+      throw new Error(
+        cropMask
+          ? `The crop polygon "${cropMask.label}" does not overlap "${req.sourceLabel || srcGrid.source}".`
+          : `The selected extraction extent does not overlap "${req.sourceLabel || srcGrid.source}".`
+      );
+    }
+
+    effectiveBBox = { minLon, minLat, maxLon, maxLat };
+    const srcLonSpan = Math.max(1e-12, gBox.maxLon - gBox.minLon);
+    const srcLatSpan = Math.max(1e-12, gBox.maxLat - gBox.minLat);
+    const rawCols = Math.max(6, Math.round(((maxLon - minLon) / srcLonSpan) * srcGrid.cols));
+    const rawRows = Math.max(6, Math.round(((maxLat - minLat) / srcLatSpan) * srcGrid.rows));
+    const maxDim = 220;
+    const scale = Math.max(rawCols, rawRows) > maxDim ? maxDim / Math.max(rawCols, rawRows) : 1;
+    cols = Math.max(6, Math.min(maxDim, Math.round(rawCols * scale)));
+    rows = Math.max(6, Math.min(maxDim, Math.round(rawRows * scale)));
+
+    values = new Float32Array(cols * rows);
+    const eLonSpan = effectiveBBox.maxLon - effectiveBBox.minLon;
+    const eLatSpan = effectiveBBox.maxLat - effectiveBBox.minLat;
+
+    for (let r = 0; r < rows; r++) {
+      const lat = effectiveBBox.maxLat - (r / (rows - 1)) * eLatSpan;
+      for (let c = 0; c < cols; c++) {
+        const lon = effectiveBBox.minLon + (c / (cols - 1)) * eLonSpan;
+        const z = sampleElevationGridAt(srcGrid, lon, lat, 'bilinear', false);
+        values[r * cols + c] = z;
+        if (Number.isFinite(z)) {
+          if (z < gridMinM) gridMinM = z;
+          if (z > gridMaxM) gridMaxM = z;
+        }
+      }
+    }
+    sourceName = req.sourceLabel || srcGrid.source || 'Loaded Elevation Grid';
+  } else {
+    const grid = await sampleElevationGrid(effectiveBBox, cols, rows, req.useLive3DEP);
+    values = grid.values;
+    gridMinM = grid.minM;
+    gridMaxM = grid.maxM;
+    sourceName = grid.source;
+  }
 
   const lonSpan = effectiveBBox.maxLon - effectiveBBox.minLon;
   const latSpan = effectiveBBox.maxLat - effectiveBBox.minLat;
@@ -837,8 +895,8 @@ export async function generateContours3DEP(req: ContourRequest): Promise<{
   const toLat = (ry: number) => effectiveBBox.maxLat - (ry / (rows - 1)) * latSpan;
 
   // Compute elevation range strictly inside the crop polygon when cropping is enabled
-  let activeMinM = grid.minM;
-  let activeMaxM = grid.maxM;
+  let activeMinM = gridMinM;
+  let activeMaxM = gridMaxM;
   if (cropMask) {
     let cMin = Infinity;
     let cMax = -Infinity;
@@ -847,7 +905,7 @@ export async function generateContours3DEP(req: ContourRequest): Promise<{
       for (let c = 0; c < cols; c++) {
         const lon = toLon(c);
         if (pointInCropMask(lon, lat, cropMask)) {
-          const v = grid.values[r * cols + c];
+          const v = values[r * cols + c];
           if (Number.isFinite(v)) {
             if (v < cMin) cMin = v;
             if (v > cMax) cMax = v;
@@ -855,14 +913,23 @@ export async function generateContours3DEP(req: ContourRequest): Promise<{
         }
       }
     }
-    if (Number.isFinite(cMin) && Number.isFinite(cMax)) {
-      activeMinM = cMin;
-      activeMaxM = cMax;
+    if (!Number.isFinite(cMin) || !Number.isFinite(cMax)) {
+      throw new Error(
+        `No valid elevation cells were found inside crop polygon "${cropMask.label}".`
+      );
     }
+    activeMinM = cMin;
+    activeMaxM = cMax;
+  } else if (!Number.isFinite(activeMinM) || !Number.isFinite(activeMaxM)) {
+    throw new Error('No valid (non-NoData) elevation cells were found in the selected extent.');
+  }
+
+  if (activeMaxM - activeMinM < 1e-4) {
+    throw new Error('Selected elevation surface is completely flat — no contour levels exist.');
   }
 
   const startLevel = Math.ceil(activeMinM / safeIntervalM) * safeIntervalM;
-  const maxLevels = 80;
+  const maxLevels = 120;
   const stepCount = Math.min(maxLevels, Math.floor((activeMaxM - startLevel) / safeIntervalM) + 1);
   const actualIntervalM =
     (activeMaxM - startLevel) / Math.max(1, stepCount) > safeIntervalM * 1.15
@@ -871,16 +938,27 @@ export async function generateContours3DEP(req: ContourRequest): Promise<{
 
   const features: GeoFeature[] = [];
   let featureIdx = 1;
+  const fineDecimals = req.intervalValue < 1 ? 2 : 1;
 
-  for (let level = startLevel; level <= activeMaxM; level += actualIntervalM) {
+  for (let level = startLevel; level <= activeMaxM + 1e-9; level += actualIntervalM) {
     const segments: Array<[LonLat, LonLat]> = [];
 
     for (let r = 0; r < rows - 1; r++) {
       for (let c = 0; c < cols - 1; c++) {
-        const tl = grid.values[r * cols + c];
-        const tr = grid.values[r * cols + c + 1];
-        const br = grid.values[(r + 1) * cols + c + 1];
-        const bl = grid.values[(r + 1) * cols + c];
+        const tl = values[r * cols + c];
+        const tr = values[r * cols + c + 1];
+        const br = values[(r + 1) * cols + c + 1];
+        const bl = values[(r + 1) * cols + c];
+
+        // Skip any cell touching a NoData (NaN) sample
+        if (
+          !Number.isFinite(tl) ||
+          !Number.isFinite(tr) ||
+          !Number.isFinite(br) ||
+          !Number.isFinite(bl)
+        ) {
+          continue;
+        }
 
         const mask =
           (tl >= level ? 8 : 0) |
@@ -949,14 +1027,24 @@ export async function generateContours3DEP(req: ContourRequest): Promise<{
     }
 
     const polylines = stitchSegments(segments);
-    const displayElev = req.intervalUnit === 'ft' ? Math.round(level / 0.3048) : Number(level.toFixed(1));
-    const stepIndex = Math.round(displayElev / req.intervalValue);
+    const elevFtRaw = level / 0.3048;
+    const displayElev =
+      req.intervalUnit === 'ft'
+        ? req.intervalValue < 1
+          ? Number(elevFtRaw.toFixed(2))
+          : Math.round(elevFtRaw)
+        : Number(level.toFixed(fineDecimals));
+    const stepIndex = Math.round(displayElev / Math.max(1e-6, req.intervalValue));
     const isIndex = Math.abs(stepIndex % Math.max(1, req.indexEvery)) === 0;
     const minVertices = cropMask ? 2 : 3;
 
     for (const rawLine of polylines) {
       if (rawLine.length < minVertices) continue;
       const coords = req.smooth && rawLine.length >= 3 ? chaikinSmooth(rawLine, 1) : rawLine;
+      const labelText =
+        req.intervalUnit === 'ft'
+          ? `${req.intervalValue < 1 ? elevFtRaw.toFixed(2) : Math.round(elevFtRaw)} ft`
+          : `${level.toFixed(fineDecimals)} m`;
       features.push({
         id: `ctr-${featureIdx++}`,
         geometry: {
@@ -965,11 +1053,11 @@ export async function generateContours3DEP(req: ContourRequest): Promise<{
         },
         properties: {
           ...(req.intervalUnit === 'ft'
-            ? { elevation_ft: Number((level / 0.3048).toFixed(1)) }
-            : { elevation_m: Number(level.toFixed(1)) }),
-          label: req.intervalUnit === 'ft' ? `${Math.round(level / 0.3048)} ft` : `${level.toFixed(1)} m`,
+            ? { elevation_ft: Number(elevFtRaw.toFixed(fineDecimals)) }
+            : { elevation_m: Number(level.toFixed(fineDecimals)) }),
+          label: labelText,
           contour_type: isIndex ? 'Index' : 'Intermediate',
-          source: grid.source,
+          source: sourceName,
         },
       });
     }
@@ -977,10 +1065,11 @@ export async function generateContours3DEP(req: ContourRequest): Promise<{
 
   return {
     features,
-    source: grid.source,
+    source: sourceName,
     minM: activeMinM,
     maxM: activeMaxM,
     gridSize: `${cols}×${rows}`,
+    bounds: effectiveBBox,
   };
 }
 

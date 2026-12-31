@@ -257,6 +257,14 @@ class TileCacheManager {
     };
   }
 
+  getLoadingCount(): number {
+    let loading = 0;
+    for (const e of this.cache.values()) {
+      if (e.status === 'loading') loading++;
+    }
+    return loading;
+  }
+
   clear(): void {
     this.cache.clear();
   }

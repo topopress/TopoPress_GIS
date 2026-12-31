@@ -96,6 +96,9 @@ import {
   applyWorldFileToImageLayer,
   loadGeoreferencedImageLayer,
 } from './gis/worldFile';
+import { exportLayersToDXF } from './gis/dxfExporter';
+import { TiffImportModal } from './components/TiffImportModal';
+import { inspectTiffFile, type TiffInspectionResult } from './gis/tiffImporter';
 
 const SETTINGS_STORAGE_KEY = 'topopress-gis-settings-v1';
 
@@ -170,6 +173,7 @@ export default function App() {
   // Modals
   const [propertiesLayerId, setPropertiesLayerId] = useState<string | null>(null);
   const [showContourModal, setShowContourModal] = useState(false);
+  const [contourSourceLayerId, setContourSourceLayerId] = useState<string | null>(null);
   const [showTerrainCompareModal, setShowTerrainCompareModal] = useState(false);
   const [compareSessionEntries, setCompareSessionEntries] = useState<CompareSessionEntry[]>([]);
   const [showRasterCalcModal, setShowRasterCalcModal] = useState(false);
@@ -185,6 +189,8 @@ export default function App() {
   const [showSettingsModal, setShowSettingsModal] = useState(false);
   const [webViewerManifest, setWebViewerManifest] = useState<WebProjectManifest | null>(null);
   const [showAboutModal, setShowAboutModal] = useState(false);
+  const [tiffImportQueue, setTiffImportQueue] = useState<TiffInspectionResult[]>([]);
+  const [tiffQueueIndex, setTiffQueueIndex] = useState(0);
 
   const fileInputRef = useRef<HTMLInputElement>(null);
   const projectInputRef = useRef<HTMLInputElement>(null);
@@ -958,17 +964,19 @@ export default function App() {
       const errors: string[] = [];
       const notices: string[] = [];
 
-      const demExts = new Set(['tif', 'tiff', 'geotiff', 'asc', 'grd', 'dem', 'xyz', 'txt']);
+      const tiffExts = new Set(['tif', 'tiff', 'geotiff']);
+      const demExts = new Set(['asc', 'grd', 'dem', 'xyz', 'txt']);
       const imageExts = new Set(['jpg', 'jpeg', 'png']);
-      const worldExts = new Set(['jgw', 'jpgw', 'jpegw', 'pgw', 'pngw', 'wld']);
+      const worldExts = new Set(['jgw', 'jpgw', 'jpegw', 'pgw', 'pngw', 'tfw', 'tifw', 'wld']);
 
       const getStem = (name: string) => name.replace(/\.[^.]+$/, '').toLowerCase();
       const getExt = (name: string) => (name.toLowerCase().split('.').pop() ?? '');
 
-      // Pass 1: Read all world files (.jgw/.jpgw/.pgw/.wld) and .prj sidecars in this batch
+      // Pass 1: Read all world files (.jgw/.jpgw/.pgw/.tfw/.tifw/.wld) and .prj sidecars in this batch
       const batchWorldFiles = new Map<string, { text: string; fileName: string }>();
       const batchPrjFiles = new Map<string, string>();
       const imageFiles: File[] = [];
+      const tiffFiles: File[] = [];
       const otherFiles: File[] = [];
 
       for (const file of files) {
@@ -988,6 +996,8 @@ export default function App() {
           }
         } else if (imageExts.has(ext)) {
           imageFiles.push(file);
+        } else if (tiffExts.has(ext)) {
+          tiffFiles.push(file);
         } else {
           otherFiles.push(file);
         }
@@ -1001,7 +1011,7 @@ export default function App() {
         const stem = getStem(imgFile.name);
         let wfEntry = batchWorldFiles.get(stem) ?? pendingWorldFilesRef.current.get(stem) ?? null;
         // Convenience fallback: if user selected exactly 1 image and 1 world file with slightly different names, pair them!
-        if (!wfEntry && imageFiles.length === 1 && batchWorldFiles.size === 1) {
+        if (!wfEntry && imageFiles.length === 1 && tiffFiles.length === 0 && batchWorldFiles.size === 1) {
           const [onlyStem, onlyWf] = Array.from(batchWorldFiles.entries())[0];
           wfEntry = onlyWf;
           consumedWorldStems.add(onlyStem);
@@ -1012,7 +1022,7 @@ export default function App() {
         }
 
         let prjText = batchPrjFiles.get(stem) ?? pendingPrjFilesRef.current.get(stem) ?? null;
-        if (!prjText && imageFiles.length === 1 && batchPrjFiles.size === 1) {
+        if (!prjText && imageFiles.length === 1 && tiffFiles.length === 0 && batchPrjFiles.size === 1) {
           const [onlyStem, onlyPrj] = Array.from(batchPrjFiles.entries())[0];
           prjText = onlyPrj;
           consumedPrjStems.add(onlyStem);
@@ -1029,7 +1039,8 @@ export default function App() {
             wfEntry?.fileName ?? null,
             prjText,
             settings.defaultCrs,
-            currentViewBBox
+            currentViewBBox,
+            customCrsList
           );
           importedLayers.push(imgLayer);
           if (!wfEntry) {
@@ -1042,7 +1053,48 @@ export default function App() {
         }
       }
 
-      // Pass 3: Handle standalone .jgw/.pgw/.wld files (either pair to an existing image layer or queue for next import)
+      // Pass 2b: Inspect GeoTIFF / TIFF files paired with optional .tfw/.tifw/.wld + .prj
+      // so the user can choose RGB Image vs Elevation DEM and verify/adjust CRS geolocation.
+      const inspectedTiffs: TiffInspectionResult[] = [];
+      for (const tiffFile of tiffFiles) {
+        const stem = getStem(tiffFile.name);
+        let wfEntry = batchWorldFiles.get(stem) ?? pendingWorldFilesRef.current.get(stem) ?? null;
+        if (!wfEntry && tiffFiles.length === 1 && imageFiles.length === 0 && batchWorldFiles.size === 1) {
+          const [onlyStem, onlyWf] = Array.from(batchWorldFiles.entries())[0];
+          wfEntry = onlyWf;
+          consumedWorldStems.add(onlyStem);
+        } else if (batchWorldFiles.has(stem)) {
+          consumedWorldStems.add(stem);
+        } else if (pendingWorldFilesRef.current.has(stem)) {
+          pendingWorldFilesRef.current.delete(stem);
+        }
+
+        let prjText = batchPrjFiles.get(stem) ?? pendingPrjFilesRef.current.get(stem) ?? null;
+        if (!prjText && tiffFiles.length === 1 && imageFiles.length === 0 && batchPrjFiles.size === 1) {
+          const [onlyStem, onlyPrj] = Array.from(batchPrjFiles.entries())[0];
+          prjText = onlyPrj;
+          consumedPrjStems.add(onlyStem);
+        } else if (batchPrjFiles.has(stem)) {
+          consumedPrjStems.add(stem);
+        } else if (pendingPrjFilesRef.current.has(stem)) {
+          pendingPrjFilesRef.current.delete(stem);
+        }
+
+        try {
+          const inspection = await inspectTiffFile(
+            tiffFile,
+            wfEntry,
+            prjText,
+            settings.defaultCrs,
+            customCrsList
+          );
+          inspectedTiffs.push(inspection);
+        } catch (err) {
+          errors.push(`${tiffFile.name}: ${err instanceof Error ? err.message : 'Failed to inspect TIFF'}`);
+        }
+      }
+
+      // Pass 3: Handle standalone .jgw/.pgw/.tfw/.wld files (either pair to an existing image layer or queue for next import)
       const updatedExistingBBoxes: BBox[] = [];
       for (const [stem, wfEntry] of batchWorldFiles.entries()) {
         if (consumedWorldStems.has(stem)) continue;
@@ -1068,7 +1120,8 @@ export default function App() {
               wfEntry.fileName,
               prjText,
               settings.defaultCrs,
-              currentViewBBox
+              currentViewBBox,
+              customCrsList
             );
             commitLayers((prev) => prev.map((l) => (l.id === matchingExisting.id ? updated : l)));
             setActiveLayerId(updated.id);
@@ -1083,7 +1136,7 @@ export default function App() {
           pendingWorldFilesRef.current.set(stem, wfEntry);
           if (prjText) pendingPrjFilesRef.current.set(stem, prjText);
           notices.push(
-            `Saved world file "${wfEntry.fileName}" — now import the matching .jpg/.png image to place it on the map`
+            `Saved world file "${wfEntry.fileName}" — now import the matching .jpg/.png/.tif image to place it on the map`
           );
         }
       }
@@ -1095,7 +1148,7 @@ export default function App() {
         }
       }
 
-      // Pass 4: Load MBTiles, DEM rasters, and Vector files
+      // Pass 4: Load MBTiles, ASCII/XYZ DEM rasters, and Vector files
       for (const file of otherFiles) {
         try {
           const ext = getExt(file.name);
@@ -1117,6 +1170,16 @@ export default function App() {
         } catch (err) {
           errors.push(`${file.name}: ${err instanceof Error ? err.message : 'Unsupported syntax'}`);
         }
+      }
+
+      if (inspectedTiffs.length > 0) {
+        setTiffImportQueue((prev) => {
+          if (prev.length === 0) {
+            setTiffQueueIndex(0);
+            return inspectedTiffs;
+          }
+          return [...prev, ...inspectedTiffs];
+        });
       }
 
       if (importedLayers.length > 0) {
@@ -1176,7 +1239,7 @@ export default function App() {
         notify(`Import error: ${errors[0]}`);
       }
     },
-    [commitLayers, currentViewBBox, fitToBBox, layers, notify, settings.defaultCrs, settings.units]
+    [commitLayers, currentViewBBox, customCrsList, fitToBBox, layers, notify, settings.defaultCrs, settings.units]
   );
 
   const handleLocalFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -1312,6 +1375,21 @@ export default function App() {
         } catch (err) {
           notify(`GeoPackage export failed: ${err instanceof Error ? err.message : 'Unknown error'}`);
         }
+      } else if (format === 'dxf') {
+        try {
+          const res = exportLayersToDXF([layer], {
+            crs: settings.defaultCrs,
+            units: settings.units,
+            include3DElevation: true,
+            includeLabels: true,
+          });
+          triggerBrowserDownload(res.blob, `${slug}.dxf`);
+          notify(
+            `Exported "${layer.name}" as AutoCAD DXF (${res.entityCount} CAD entities · ${res.crs} · 3D Z in ${res.zUnit})`
+          );
+        } catch (err) {
+          notify(`DXF export failed: ${err instanceof Error ? err.message : 'Unknown error'}`);
+        }
       } else if (format === 'kml') {
         const kml = exportMergedLayersToKML([layer], layer.name);
         triggerBrowserDownload(
@@ -1342,12 +1420,12 @@ export default function App() {
         notify(`Exported "${layer.name}" as ESRI ASCII Grid (${outUnit})`);
       }
     },
-    [layers, notify, settings.units]
+    [layers, notify, settings.defaultCrs, settings.units]
   );
 
-  // Combined multi-layer vector export (supports mixed Points/Lines/Polygons + merged attribute tables)
+  // Combined multi-layer vector export (supports mixed Points/Lines/Polygons/Contours + merged attribute tables)
   const handleExportMultipleLayers = useCallback(
-    async (ids: string[], format: 'kmz' | 'gpkg' | 'kml' | 'geojson' | 'csv-wkt' | 'dialog') => {
+    async (ids: string[], format: 'kmz' | 'gpkg' | 'dxf' | 'kml' | 'geojson' | 'csv-wkt' | 'dialog') => {
       if (format === 'dialog') {
         setExportReturnFormat('gpkg');
         setExportModalTab('formats');
@@ -1383,6 +1461,17 @@ export default function App() {
           notify(
             `Exported ${res.layerCount} layers (${res.featureCount} features · ${res.geometryTypes.join(' + ')} · ${res.fieldCount} merged columns) to ${slug}.gpkg`
           );
+        } else if (format === 'dxf') {
+          const res = exportLayersToDXF(targetLayers, {
+            crs: settings.defaultCrs,
+            units: settings.units,
+            include3DElevation: true,
+            includeLabels: true,
+          });
+          triggerBrowserDownload(res.blob, `${slug}.dxf`);
+          notify(
+            `Exported ${res.layerCount} layers (${res.entityCount} CAD entities across ${res.cadLayerNames.length} CAD layers · ${res.crs} · 3D Z in ${res.zUnit}) to ${slug}.dxf`
+          );
         } else if (format === 'kml') {
           const kml = exportMergedLayersToKML(targetLayers, baseName);
           triggerBrowserDownload(
@@ -1413,7 +1502,7 @@ export default function App() {
         notify(`Combined export failed: ${err instanceof Error ? err.message : 'Unknown error'}`);
       }
     },
-    [layers, notify, projectName, settings.defaultCrs]
+    [layers, notify, projectName, settings.defaultCrs, settings.units]
   );
 
   // Save Terrain Profile stations (Start, Placed Points, End) as a permanent Point vector layer
@@ -1813,6 +1902,18 @@ export default function App() {
           label: 'Terrain Comparison (Multi-DEM Min / Max / Diff)...',
           onClick: () => setShowTerrainCompareModal(true),
         },
+        {
+          id: 'r-dem-contours',
+          label: 'Generate Contours from Elevation Grid...',
+          onClick: () => {
+            const preferredDem =
+              (activeLayer?.elevationGrid ? activeLayer : null) ??
+              layers.find((l) => l.kind === 'raster' && Boolean(l.elevationGrid)) ??
+              null;
+            setContourSourceLayerId(preferredDem?.id ?? null);
+            setShowContourModal(true);
+          },
+        },
       ],
     },
     {
@@ -1826,9 +1927,12 @@ export default function App() {
         },
         {
           id: 't-contours',
-          label: 'USGS 1m 3DEP Contour Generator...',
+          label: 'Contour Generator (Elevation Grids & USGS 3DEP)...',
           shortcut: 'Ctrl+Shift+C',
-          onClick: () => setShowContourModal(true),
+          onClick: () => {
+            setContourSourceLayerId(activeLayer?.elevationGrid ? activeLayer.id : null);
+            setShowContourModal(true);
+          },
         },
         {
           id: 't-profile',
@@ -1855,7 +1959,7 @@ export default function App() {
       label: 'Export',
       items: [
         { id: 'ex-print', label: 'Quick Map Layout / Print to PDF...', shortcut: 'Ctrl+P', onClick: () => setShowPrintModal(true) },
-        { id: 'ex-formats', label: 'Export KMZ / MBTiles / GeoTIFF / JGW / GeoJSON...', onClick: () => setExportModalTab('formats') },
+        { id: 'ex-formats', label: 'Export DXF / KMZ / GeoPackage / MBTiles / GeoTIFF / JGW...', onClick: () => setExportModalTab('formats') },
         { id: 'div-ex1', label: '', divider: true },
         { id: 'ex-web', label: 'Save Project for Web (Dropbox Manifest)...', onClick: () => setExportModalTab('web') },
         {
@@ -1919,7 +2023,7 @@ export default function App() {
         ref={fileInputRef}
         type="file"
         multiple
-        accept=".geojson,.json,.kml,.kmz,.gpx,.csv,.tsv,.tif,.tiff,.geotiff,.asc,.grd,.dem,.xyz,.txt,.mbtiles,.jpg,.jpeg,.jgw,.jpgw,.jpegw,.png,.pgw,.pngw,.wld,.prj"
+        accept=".geojson,.json,.kml,.kmz,.gpx,.csv,.tsv,.tif,.tiff,.geotiff,.tfw,.tifw,.asc,.grd,.dem,.xyz,.txt,.mbtiles,.jpg,.jpeg,.jgw,.jpgw,.jpegw,.png,.pgw,.pngw,.wld,.prj"
         onChange={handleLocalFileChange}
         className="hidden"
       />
@@ -1958,7 +2062,10 @@ export default function App() {
         onRedo={handleRedo}
         onImportFile={() => fileInputRef.current?.click()}
         onOpenOnlineCatalog={() => setShowOnlineModal(true)}
-        onOpenContourModal={() => setShowContourModal(true)}
+        onOpenContourModal={() => {
+          setContourSourceLayerId(activeLayer?.elevationGrid ? activeLayer.id : null);
+          setShowContourModal(true);
+        }}
         onOpenTerrainCompare={() => setShowTerrainCompareModal(true)}
         onOpenPrintComposer={() => setShowPrintModal(true)}
         onOpenExportDialog={() => setExportModalTab('formats')}
@@ -1997,6 +2104,10 @@ export default function App() {
               }}
               onExportLayer={handleExportSingleLayer}
               onExportMultipleLayers={handleExportMultipleLayers}
+              onGenerateContoursFromDEM={(id) => {
+                setContourSourceLayerId(id);
+                setShowContourModal(true);
+              }}
               onOpenAttributeTable={(id) => {
                 setAttributeLayerId(id);
                 setActiveLayerId(id);
@@ -2072,7 +2183,7 @@ export default function App() {
                   Drop GIS Files to Import
                 </div>
                 <div className="mt-1 text-xs text-slate-300">
-                  MBTiles (.mbtiles) · Georeferenced Imagery (.jpg + .jgw, .png + .pgw, .prj) · DEMs (.tif, .asc) · Vectors (.geojson, .kml, .kmz, .gpx)
+                  GeoTIFF RGB / DEM (.tif, .tiff, .tfw, .prj) · MBTiles (.mbtiles) · Georeferenced Imagery (.jpg + .jgw, .png + .pgw) · ASCII DEM (.asc) · Vectors (.geojson, .kml, .kmz, .gpx)
                 </div>
               </div>
             </div>
@@ -2426,6 +2537,41 @@ export default function App() {
         })()}
 
       {/* Modals */}
+      {tiffImportQueue[tiffQueueIndex] && (
+        <TiffImportModal
+          key={`${tiffImportQueue[tiffQueueIndex].fileName}-${tiffQueueIndex}`}
+          inspection={tiffImportQueue[tiffQueueIndex]}
+          queueIndex={tiffQueueIndex}
+          queueTotal={tiffImportQueue.length}
+          projectCrs={settings.defaultCrs}
+          units={settings.units}
+          currentViewBBox={currentViewBBox}
+          customCrsList={customCrsList}
+          onImported={(layer, zoomToBounds, summary) => {
+            commitLayers((prev) => [layer, ...prev]);
+            setActiveLayerId(layer.id);
+            if (zoomToBounds) {
+              fitToBBox(zoomToBounds);
+            }
+            notify(summary);
+            if (tiffQueueIndex + 1 < tiffImportQueue.length) {
+              setTiffQueueIndex((idx) => idx + 1);
+            } else {
+              setTiffImportQueue([]);
+              setTiffQueueIndex(0);
+            }
+          }}
+          onSkipOrClose={() => {
+            if (tiffQueueIndex + 1 < tiffImportQueue.length) {
+              setTiffQueueIndex((idx) => idx + 1);
+            } else {
+              setTiffImportQueue([]);
+              setTiffQueueIndex(0);
+            }
+          }}
+        />
+      )}
+
       {showContourModal && (
         <ContourModal
           layers={layers}
@@ -2435,10 +2581,12 @@ export default function App() {
           offlineMode={settings.offlineMode}
           defaultUnit={settings.units === 'imperial' ? 'ft' : 'm'}
           initialCropMaskId={pendingCropMaskId}
+          initialSourceLayerId={contourSourceLayerId}
+          onChangeSourceLayerId={setContourSourceLayerId}
           onRequestDrawBBox={() => {
             setShowContourModal(false);
             setActiveTool('contour-bbox');
-            notify('Drag a rectangle on the 2D map to set the 3DEP contour area');
+            notify('Drag a rectangle on the 2D map to set the contour extraction area');
           }}
           onRequestDrawCropPolygon={() => {
             setShowContourModal(false);
@@ -2452,11 +2600,13 @@ export default function App() {
             setActiveLayerId(layer.id);
             setContourDrawnBBox(null);
             setPendingCropMaskId(null);
+            setContourSourceLayerId(null);
             notify(summary);
           }}
           onClose={() => {
             setShowContourModal(false);
             setPendingCropMaskId(null);
+            setContourSourceLayerId(null);
           }}
         />
       )}

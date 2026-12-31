@@ -12,11 +12,8 @@
  * - Full affine support including rotated/skewed imagery
  */
 
-import type { BBox, GeoreferencedImageData, GISLayer, LonLat } from './types';
-import { webMercatorToLonLat } from './crs';
-
-const FT_TO_M = 0.3048;
-const US_FT_TO_M = 1200 / 3937;
+import type { BBox, CRSDefinition, GeoreferencedImageData, GISLayer, LonLat } from './types';
+import { projectToWGS84, resolveProj4Def } from './projectionEngine';
 
 export interface WorldFileParams {
   A: number; // pixel size in X direction
@@ -28,7 +25,7 @@ export interface WorldFileParams {
   fileName: string;
 }
 
-/** Parse a standard 6-line ESRI World File (.jgw, .jpgw, .pgw, .wld) */
+/** Parse a standard 6-line ESRI World File (.jgw, .jpgw, .pgw, .tfw, .tifw, .wld) */
 export function parseWorldFileText(text: string, fileName: string): WorldFileParams {
   const nums = text
     .split(/\r?\n/)
@@ -53,151 +50,6 @@ export function parseWorldFileText(text: string, fileName: string): WorldFilePar
   return { A, D, B, E, C, F, fileName };
 }
 
-/** Exact WGS84/GRS80 Inverse Transverse Mercator for UTM zones */
-function utmToLonLat(
-  easting: number,
-  northing: number,
-  zone: number,
-  northern: boolean
-): LonLat {
-  const a = 6378137.0;
-  const f = 1 / 298.257223563;
-  const eSq = f * (2 - f);
-  const ePrimeSq = eSq / (1 - eSq);
-  const k0 = 0.9996;
-
-  const x = easting - 500000.0;
-  const y = northern ? northing : northing - 10000000.0;
-
-  const M = y / k0;
-  const mu =
-    M / (a * (1 - eSq / 4 - (3 * eSq * eSq) / 64 - (5 * eSq * eSq * eSq) / 256));
-
-  const e1 = (1 - Math.sqrt(1 - eSq)) / (1 + Math.sqrt(1 - eSq));
-  const phi1 =
-    mu +
-    ((3 * e1) / 2 - (27 * Math.pow(e1, 3)) / 32) * Math.sin(2 * mu) +
-    ((21 * e1 * e1) / 16 - (55 * Math.pow(e1, 4)) / 32) * Math.sin(4 * mu) +
-    ((151 * Math.pow(e1, 3)) / 96) * Math.sin(6 * mu) +
-    ((1097 * Math.pow(e1, 4)) / 512) * Math.sin(8 * mu);
-
-  const sinPhi1 = Math.sin(phi1);
-  const cosPhi1 = Math.cos(phi1);
-  const tanPhi1 = Math.tan(phi1);
-
-  const N1 = a / Math.sqrt(1 - eSq * sinPhi1 * sinPhi1);
-  const T1 = tanPhi1 * tanPhi1;
-  const C1 = ePrimeSq * cosPhi1 * cosPhi1;
-  const R1 = (a * (1 - eSq)) / Math.pow(1 - eSq * sinPhi1 * sinPhi1, 1.5);
-  const D = x / (N1 * k0);
-
-  const latRad =
-    phi1 -
-    ((N1 * tanPhi1) / R1) *
-      ((D * D) / 2 -
-        ((5 + 3 * T1 + 10 * C1 - 4 * C1 * C1 - 9 * ePrimeSq) * Math.pow(D, 4)) / 24 +
-        ((61 + 90 * T1 + 298 * C1 + 45 * T1 * T1 - 252 * ePrimeSq - 3 * C1 * C1) *
-          Math.pow(D, 6)) /
-          720);
-
-  const lonOriginDeg = (zone - 1) * 6 - 180 + 3;
-  const lonRad =
-    (D -
-      ((1 + 2 * T1 + C1) * Math.pow(D, 3)) / 6 +
-      ((5 - 2 * C1 + 28 * T1 - 3 * C1 * C1 + 8 * ePrimeSq + 24 * T1 * T1) * Math.pow(D, 5)) /
-        120) /
-    cosPhi1;
-
-  return [lonOriginDeg + (lonRad * 180) / Math.PI, (latRad * 180) / Math.PI];
-}
-
-/** Inverse of Virginia South State Plane (EPSG:2284, US Survey Feet) matching crs.ts */
-function vaStatePlaneToLonLat(eastingFt: number, northingFt: number): LonLat {
-  const lat0 = 36.3333333333;
-  const lon0 = -78.5;
-  const mPerDegLat = 110975.0;
-  const eastingM = eastingFt * US_FT_TO_M;
-  const northingM = northingFt * US_FT_TO_M;
-  const lat = lat0 + (northingM - 1000000.0) / mPerDegLat;
-  const mPerDegLon = Math.max(1000, 111320.0 * Math.cos((lat * Math.PI) / 180));
-  const lon = lon0 + (eastingM - 3500000.0) / mPerDegLon;
-  return [lon, lat];
-}
-
-interface DetectedPrj {
-  crs: string;
-  mode: 'geo' | 'mercator' | 'utm' | 'va2284';
-  utmZone?: number;
-  utmNorth?: boolean;
-  unitToMeters: number;
-}
-
-function detectProjectionFromPrj(prjText: string): DetectedPrj | null {
-  const up = prjText.toUpperCase();
-  const isUsFoot = up.includes('FOOT_US') || up.includes('US_SURVEY_FOOT') || up.includes('0.3048006');
-  const isFoot = isUsFoot || up.includes('UNIT["FOOT') || up.includes('0.3048');
-  const unitToMeters = isUsFoot ? US_FT_TO_M : isFoot ? FT_TO_M : 1.0;
-
-  if (up.includes('PSEUDO_MERCATOR') || up.includes('AUXILIARY_SPHERE') || up.includes('3857')) {
-    return { crs: 'EPSG:3857', mode: 'mercator', unitToMeters };
-  }
-
-  if (up.includes('VIRGINIA') && up.includes('SOUTH')) {
-    return { crs: 'EPSG:2284', mode: 'va2284', unitToMeters: US_FT_TO_M };
-  }
-
-  const utmMatch = up.match(/UTM[\s_]*ZONE[\s_]*(\d{1,2})\s*([NS])?/);
-  if (utmMatch) {
-    const zone = Number(utmMatch[1]);
-    const north = utmMatch[2] !== 'S';
-    if (zone >= 1 && zone <= 60) {
-      const code = north
-        ? up.includes('NAD83') || up.includes('NAD_1983')
-          ? `EPSG:${26900 + zone}`
-          : `EPSG:${32600 + zone}`
-        : `EPSG:${32700 + zone}`;
-      return { crs: code, mode: 'utm', utmZone: zone, utmNorth: north, unitToMeters };
-    }
-  }
-
-  if (up.startsWith('GEOGCS[') || (!up.includes('PROJCS[') && (up.includes('WGS_1984') || up.includes('WGS 84') || up.includes('NAD83') || up.includes('NAD_1983')))) {
-    return {
-      crs: up.includes('NAD83') || up.includes('NAD_1983') ? 'EPSG:4269' : 'EPSG:4326',
-      mode: 'geo',
-      unitToMeters: 1.0,
-    };
-  }
-
-  return null;
-}
-
-function parseProjectCrs(crs: string): DetectedPrj | null {
-  const code = crs.trim().toUpperCase();
-  if (code === 'EPSG:4326' || code === 'EPSG:4269') {
-    return { crs: code, mode: 'geo', unitToMeters: 1.0 };
-  }
-  if (code === 'EPSG:3857') {
-    return { crs: 'EPSG:3857', mode: 'mercator', unitToMeters: 1.0 };
-  }
-  if (code === 'EPSG:2284') {
-    return { crs: 'EPSG:2284', mode: 'va2284', unitToMeters: US_FT_TO_M };
-  }
-  const m = code.match(/^EPSG:(\d+)$/);
-  if (m) {
-    const num = Number(m[1]);
-    if (num >= 32601 && num <= 32660) {
-      return { crs: code, mode: 'utm', utmZone: num - 32600, utmNorth: true, unitToMeters: 1.0 };
-    }
-    if (num >= 32701 && num <= 32760) {
-      return { crs: code, mode: 'utm', utmZone: num - 32700, utmNorth: false, unitToMeters: 1.0 };
-    }
-    if (num >= 26901 && num <= 26923) {
-      return { crs: code, mode: 'utm', utmZone: num - 26900, utmNorth: true, unitToMeters: 1.0 };
-    }
-  }
-  return null;
-}
-
 function isValidGeoCorners(corners: LonLat[]): boolean {
   return corners.every(
     ([lon, lat]) =>
@@ -207,22 +59,6 @@ function isValidGeoCorners(corners: LonLat[]): boolean {
       lon <= 180.5 &&
       lat >= -89.5 &&
       lat <= 89.5
-  );
-}
-
-function transformRawPoint(x: number, y: number, proj: DetectedPrj): LonLat {
-  if (proj.mode === 'geo') return [x, y];
-  if (proj.mode === 'mercator') {
-    return webMercatorToLonLat([x * proj.unitToMeters, y * proj.unitToMeters]);
-  }
-  if (proj.mode === 'va2284') {
-    return vaStatePlaneToLonLat(x, y);
-  }
-  return utmToLonLat(
-    x * proj.unitToMeters,
-    y * proj.unitToMeters,
-    proj.utmZone ?? 17,
-    proj.utmNorth ?? true
   );
 }
 
@@ -237,6 +73,33 @@ function cornersToBBox(corners: [LonLat, LonLat, LonLat, LonLat]): BBox {
   };
 }
 
+/** Detect whether 4 WGS84 corners have meaningful rotation/meridian convergence relative to geographic axes */
+export function cornersHaveSkew(corners: [LonLat, LonLat, LonLat, LonLat]): boolean {
+  const [tl, tr, , bl] = corners;
+  const widthDeg = Math.hypot(tr[0] - tl[0], tr[1] - tl[1]);
+  const heightDeg = Math.hypot(bl[0] - tl[0], bl[1] - tl[1]);
+  if (widthDeg < 1e-12 || heightDeg < 1e-12) return false;
+  return (
+    Math.abs(tr[1] - tl[1]) / widthDeg > 0.0005 ||
+    Math.abs(bl[0] - tl[0]) / heightDeg > 0.0005
+  );
+}
+
+function projectRawCorners(
+  rawCorners: [[number, number], [number, number], [number, number], [number, number]],
+  defOrCode: string,
+  customCrsList?: CRSDefinition[]
+): [LonLat, LonLat, LonLat, LonLat] | null {
+  const out: LonLat[] = [];
+  for (const pt of rawCorners) {
+    const ll = projectToWGS84(pt, defOrCode, customCrsList);
+    if (!ll) return null;
+    out.push(ll);
+  }
+  const tuple = out as [LonLat, LonLat, LonLat, LonLat];
+  return isValidGeoCorners(tuple) ? tuple : null;
+}
+
 /**
  * Compute geographic WGS84 footprint from image pixel dimensions and 6-line ESRI World File.
  */
@@ -246,7 +109,8 @@ export function computeWorldFileFootprint(
   wf: WorldFileParams,
   projectCrs: string,
   fallbackBBox: BBox,
-  prjText?: string | null
+  prjText?: string | null,
+  customCrsList?: CRSDefinition[]
 ): {
   corners: [LonLat, LonLat, LonLat, LonLat];
   bbox: BBox;
@@ -268,24 +132,19 @@ export function computeWorldFileFootprint(
     rawCorner(-0.5, height - 0.5),
   ];
 
-  const hasRotation = Math.abs(wf.B) > 1e-12 || Math.abs(wf.D) > 1e-12;
+  const affineSkewed = Math.abs(wf.B) > 1e-12 || Math.abs(wf.D) > 1e-12;
 
-  // Priority 1: Explicit .prj sidecar WKT
+  // Priority 1: Explicit .prj sidecar WKT via proj4
   if (prjText && prjText.trim()) {
-    const prjDetected = detectProjectionFromPrj(prjText);
-    if (prjDetected) {
-      const geo = rawCorners.map(([x, y]) => transformRawPoint(x, y, prjDetected)) as [
-        LonLat,
-        LonLat,
-        LonLat,
-        LonLat,
-      ];
-      if (isValidGeoCorners(geo)) {
+    const prjResolved = resolveProj4Def(prjText, customCrsList);
+    if (prjResolved) {
+      const geo = projectRawCorners(rawCorners, prjResolved.def, customCrsList);
+      if (geo) {
         return {
           corners: geo,
           bbox: cornersToBBox(geo),
-          crs: prjDetected.crs,
-          hasRotation,
+          crs: prjResolved.code,
+          hasRotation: affineSkewed || cornersHaveSkew(geo),
           georeferenced: true,
         };
       }
@@ -294,68 +153,40 @@ export function computeWorldFileFootprint(
 
   // Priority 2: Coordinates are directly geographic degrees (WGS84 / NAD83)
   const rawAsLonLat = rawCorners as [LonLat, LonLat, LonLat, LonLat];
-  if (
-    isValidGeoCorners(rawAsLonLat) &&
-    Math.abs(wf.A) < 5 &&
-    Math.abs(wf.E) < 5
-  ) {
+  if (isValidGeoCorners(rawAsLonLat) && Math.abs(wf.A) < 5 && Math.abs(wf.E) < 5) {
     return {
       corners: rawAsLonLat,
       bbox: cornersToBBox(rawAsLonLat),
       crs: 'EPSG:4326',
-      hasRotation,
+      hasRotation: affineSkewed || cornersHaveSkew(rawAsLonLat),
       georeferenced: true,
     };
   }
 
-  // Priority 3: Active Project CRS (if projected)
-  const projCrs = parseProjectCrs(projectCrs);
-  if (projCrs && projCrs.mode !== 'geo') {
-    const candidate = rawCorners.map(([x, y]) => transformRawPoint(x, y, projCrs)) as [
-      LonLat,
-      LonLat,
-      LonLat,
-      LonLat,
-    ];
-    if (isValidGeoCorners(candidate)) {
+  // Priority 3: Active Project CRS (exact proj4 — supports State Plane, UTM, Web Mercator, Albers, Custom)
+  const projResolved = resolveProj4Def(projectCrs, customCrsList);
+  if (projResolved && projResolved.units !== 'degrees') {
+    const candidate = projectRawCorners(rawCorners, projResolved.def, customCrsList);
+    if (candidate) {
       const bb = cornersToBBox(candidate);
-      if (bb.maxLon - bb.minLon > 1e-6 && bb.maxLon - bb.minLon < 40 && bb.maxLat - bb.minLat < 40) {
+      if (
+        bb.maxLon - bb.minLon > 1e-7 &&
+        bb.maxLon - bb.minLon < 40 &&
+        bb.maxLat - bb.minLat > 1e-7 &&
+        bb.maxLat - bb.minLat < 40
+      ) {
         return {
           corners: candidate,
           bbox: bb,
-          crs: projCrs.crs,
-          hasRotation,
+          crs: projResolved.code,
+          hasRotation: affineSkewed || cornersHaveSkew(candidate),
           georeferenced: true,
         };
       }
     }
   }
 
-  // Priority 4: Heuristic Web Mercator (EPSG:3857) when coordinates are in [-20,037,509 .. +20,037,509]
-  const looksWebMercator = rawCorners.every(
-    ([x, y]) => Math.abs(x) <= 20037509 && Math.abs(y) <= 20037509
-  ) && rawCorners.some(([x, y]) => Math.abs(x) > 1000000 || Math.abs(y) > 1000000);
-
-  if (looksWebMercator) {
-    const mercProj: DetectedPrj = { crs: 'EPSG:3857', mode: 'mercator', unitToMeters: 1.0 };
-    const candidate = rawCorners.map(([x, y]) => transformRawPoint(x, y, mercProj)) as [
-      LonLat,
-      LonLat,
-      LonLat,
-      LonLat,
-    ];
-    if (isValidGeoCorners(candidate)) {
-      return {
-        corners: candidate,
-        bbox: cornersToBBox(candidate),
-        crs: 'EPSG:3857',
-        hasRotation,
-        georeferenced: true,
-      };
-    }
-  }
-
-  // Priority 5: Heuristic UTM using map center's zone if Easting ~ [100k..900k] and Northing ~ [0..10M]
+  // Priority 4: Heuristic UTM using map center's zone if Easting ~ [100k..900k] and Northing ~ [0..10M]
   const looksUTM = rawCorners.every(
     ([x, y]) => x >= 100000 && x <= 900000 && y >= 0 && y <= 10000000
   );
@@ -364,27 +195,40 @@ export function computeWorldFileFootprint(
     const centerLat = (fallbackBBox.minLat + fallbackBBox.maxLat) / 2;
     const zone = Math.max(1, Math.min(60, Math.floor((centerLon + 180) / 6) + 1));
     const northern = centerLat >= 0;
-    const utmProj: DetectedPrj = {
-      crs: northern ? `EPSG:${32600 + zone}` : `EPSG:${32700 + zone}`,
-      mode: 'utm',
-      utmZone: zone,
-      utmNorth: northern,
-      unitToMeters: 1.0,
-    };
-    const candidate = rawCorners.map(([x, y]) => transformRawPoint(x, y, utmProj)) as [
-      LonLat,
-      LonLat,
-      LonLat,
-      LonLat,
-    ];
-    if (isValidGeoCorners(candidate)) {
+    const utmCode = northern ? `EPSG:${32600 + zone}` : `EPSG:${32700 + zone}`;
+    const candidate = projectRawCorners(rawCorners, utmCode, customCrsList);
+    if (candidate) {
       return {
         corners: candidate,
         bbox: cornersToBBox(candidate),
-        crs: utmProj.crs,
-        hasRotation,
+        crs: utmCode,
+        hasRotation: affineSkewed || cornersHaveSkew(candidate),
         georeferenced: true,
       };
+    }
+  }
+
+  // Priority 5: Heuristic Web Mercator (EPSG:3857) ONLY if resulting WGS84 center is in the same hemisphere as project view
+  const looksWebMercator =
+    rawCorners.every(([x, y]) => Math.abs(x) <= 20037509 && Math.abs(y) <= 20037509) &&
+    rawCorners.some(([x, y]) => Math.abs(x) > 1000000 || Math.abs(y) > 1000000);
+
+  if (looksWebMercator) {
+    const candidate = projectRawCorners(rawCorners, 'EPSG:3857', customCrsList);
+    if (candidate) {
+      const bb = cornersToBBox(candidate);
+      const viewLon = (fallbackBBox.minLon + fallbackBBox.maxLon) / 2;
+      const candLon = (bb.minLon + bb.maxLon) / 2;
+      // Guard against mistaking positive US State Plane Eastings (~10M ft) for positive Eastern Hemisphere Web Mercator!
+      if (Math.abs(candLon - viewLon) < 45) {
+        return {
+          corners: candidate,
+          bbox: bb,
+          crs: 'EPSG:3857',
+          hasRotation: affineSkewed || cornersHaveSkew(candidate),
+          georeferenced: true,
+        };
+      }
     }
   }
 
@@ -462,7 +306,8 @@ export async function loadGeoreferencedImageLayer(
   worldFileName: string | null,
   prjText: string | null,
   projectCrs: string,
-  fallbackBBox: BBox
+  fallbackBBox: BBox,
+  customCrsList?: CRSDefinition[]
 ): Promise<GISLayer> {
   const { image, imageUrl, width, height } = await decodeImageFile(imageFile);
   const ext = (imageFile.name.split('.').pop() || 'JPG').toUpperCase();
@@ -474,7 +319,15 @@ export async function loadGeoreferencedImageLayer(
   if (worldFileText && worldFileName) {
     try {
       wf = parseWorldFileText(worldFileText, worldFileName);
-      footprint = computeWorldFileFootprint(width, height, wf, projectCrs, fallbackBBox, prjText);
+      footprint = computeWorldFileFootprint(
+        width,
+        height,
+        wf,
+        projectCrs,
+        fallbackBBox,
+        prjText,
+        customCrsList
+      );
     } catch (err) {
       URL.revokeObjectURL(imageUrl);
       throw err;
@@ -530,7 +383,8 @@ export function applyWorldFileToImageLayer(
   worldFileName: string,
   prjText: string | null,
   projectCrs: string,
-  fallbackBBox: BBox
+  fallbackBBox: BBox,
+  customCrsList?: CRSDefinition[]
 ): GISLayer {
   const existing = layer.georeferencedImage;
   if (!existing) return layer;
@@ -542,7 +396,8 @@ export function applyWorldFileToImageLayer(
     wf,
     projectCrs,
     fallbackBBox,
-    prjText
+    prjText,
+    customCrsList
   );
 
   const imgExt = (existing.sourceFileName.split('.').pop() || 'JPG').toUpperCase();

@@ -4,6 +4,7 @@
  * and custom WKT/PROJ strings with mathematically accurate forward/inverse projections.
  */
 import type { CRSDefinition, LonLat } from './types';
+import { projectFromWGS84 } from './projectionEngine';
 
 export const BUILTIN_CRS_LIST: CRSDefinition[] = [
   {
@@ -140,6 +141,34 @@ export function lonLatToVAStatePlane([lon, lat]: LonLat): [number, number] {
   const northingM = 1000000.0 + (lat - lat0) * mPerDegLat;
   const mToUsFt = 3.280833333333333;
   return [eastingM * mToUsFt, northingM * mToUsFt];
+}
+
+/** Project a WGS84 [lon, lat] coordinate into the specified CRS [x, y] */
+export function projectLonLatToCRS(coord: LonLat, crsCode: string): [number, number] {
+  if (crsCode === 'EPSG:3857') {
+    return lonLatToWebMercator(coord);
+  }
+  if (crsCode === 'EPSG:26917' || crsCode === 'EPSG:32617') {
+    return lonLatToUTM(coord, 17);
+  }
+  if (crsCode === 'EPSG:26918') {
+    return lonLatToUTM(coord, 18);
+  }
+  if (crsCode === 'EPSG:2284') {
+    return lonLatToVAStatePlane(coord);
+  }
+  if (crsCode === 'EPSG:5070') {
+    const [x, y] = lonLatToWebMercator(coord);
+    return [x * 0.88, y * 0.92];
+  }
+  // EPSG:4326, EPSG:4269, or custom geographic CRS
+  return [coord[0], coord[1]];
+}
+
+/** Return horizontal linear/angular units for a CRS code */
+export function getCRSUnits(crsCode: string): 'degrees' | 'meters' | 'feet' {
+  const found = BUILTIN_CRS_LIST.find((c) => c.code === crsCode);
+  return found?.units ?? 'degrees';
 }
 
 export function formatDMS(deg: number, isLat: boolean): string {

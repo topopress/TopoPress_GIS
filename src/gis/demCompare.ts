@@ -25,8 +25,15 @@ import type {
 } from './types';
 import type { ElevationGrid } from './elevation';
 import { pointInCropMask } from './polygonCrop';
+import {
+  FT_TO_M,
+  projectToWGS84,
+  resolveGeoKeysToProj4,
+  resolveProj4Def,
+  US_FT_TO_M,
+  type ResolvedProjection,
+} from './projectionEngine';
 
-const FT_TO_M = 0.3048;
 const M_TO_FT = 3.280839895;
 
 export type DemCompareOperation = 'min' | 'max' | 'mean' | 'diff' | 'range';
@@ -180,7 +187,8 @@ function resolveBoundsToWGS84(
   rawBounds: [number, number, number, number],
   projectedEpsg: number | undefined,
   linearUnitToMeters: number,
-  fallbackBBox: BBox
+  fallbackBBox: BBox,
+  resolvedGeoProj?: ResolvedProjection | null
 ): {
   bbox: BBox;
   nativeBounds?: { minX: number; minY: number; maxX: number; maxY: number };
@@ -204,25 +212,38 @@ function resolveBoundsToWGS84(
 
   const nativeBounds = { minX, minY, maxX, maxY };
 
-  // Web Mercator (EPSG:3857 / 3785 / 900913)
-  if (
-    projectedEpsg === 3857 ||
-    projectedEpsg === 3785 ||
-    projectedEpsg === 900913
-  ) {
-    const [minLon, minLat] = webMercatorToLonLat(minX * linearUnitToMeters, minY * linearUnitToMeters);
-    const [maxLon, maxLat] = webMercatorToLonLat(maxX * linearUnitToMeters, maxY * linearUnitToMeters);
-    if (isGeographicExtent(minLon, minLat, maxLon, maxLat)) {
-      return {
-        bbox: { minLon, minLat, maxLon, maxLat },
-        nativeBounds,
-        nativeCrs: `EPSG:${projectedEpsg}`,
-        georeferenced: true,
-      };
+  // 1. Exact proj4 projection from GeoTIFF GeoKeys or EPSG registry (handles ALL State Plane, UTM, Albers, LCC, TM, 32767!)
+  const proj =
+    resolvedGeoProj ??
+    (projectedEpsg && projectedEpsg !== 32767 ? resolveProj4Def(`EPSG:${projectedEpsg}`) : null);
+
+  if (proj && proj.units !== 'degrees') {
+    const rawPts: Array<[number, number]> = [
+      [minX, minY],
+      [maxX, minY],
+      [maxX, maxY],
+      [minX, maxY],
+    ];
+    const geoPts = rawPts.map((pt) => projectToWGS84(pt, proj.def));
+    if (geoPts.every((p): p is [number, number] => p !== null)) {
+      const lons = geoPts.map((p) => p[0]);
+      const lats = geoPts.map((p) => p[1]);
+      const minLon = Math.min(...lons);
+      const maxLon = Math.max(...lons);
+      const minLat = Math.min(...lats);
+      const maxLat = Math.max(...lats);
+      if (isGeographicExtent(minLon, minLat, maxLon, maxLat)) {
+        return {
+          bbox: { minLon, minLat, maxLon, maxLat },
+          nativeBounds,
+          nativeCrs: proj.code,
+          georeferenced: true,
+        };
+      }
     }
   }
 
-  // UTM zones: WGS84 North (32601..32660), WGS84 South (32701..32760), NAD83 North (26901..26923), NAD27 North (26701..26723)
+  // 2. Fallback analytic UTM for any UTM code if proj4 was somehow skipped
   if (projectedEpsg) {
     let zone = 0;
     let northern = true;
@@ -264,7 +285,7 @@ function resolveBoundsToWGS84(
     }
   }
 
-  // Fallback heuristic: if coordinates look like Web Mercator meters (abs <= 20,037,509 and no CRS code)
+  // 3. Guarded Web Mercator heuristic (only if no projectedEpsg AND result is within 45 deg of current map longitude)
   if (
     !projectedEpsg &&
     Math.abs(minX) <= 20037509 &&
@@ -275,7 +296,9 @@ function resolveBoundsToWGS84(
   ) {
     const [minLon, minLat] = webMercatorToLonLat(minX, minY);
     const [maxLon, maxLat] = webMercatorToLonLat(maxX, maxY);
-    if (isGeographicExtent(minLon, minLat, maxLon, maxLat)) {
+    const viewLon = (fallbackBBox.minLon + fallbackBBox.maxLon) / 2;
+    const candLon = (minLon + maxLon) / 2;
+    if (isGeographicExtent(minLon, minLat, maxLon, maxLat) && Math.abs(candLon - viewLon) < 45) {
       return {
         bbox: { minLon, minLat, maxLon, maxLat },
         nativeBounds,
@@ -380,21 +403,26 @@ async function parseGeoTIFFDem(
     throw new Error(`GeoTIFF "${fileName}" has invalid dimensions (${rawCols}x${rawRows}).`);
   }
 
-  const geoKeys = (image.getGeoKeys?.() ?? {}) as Record<string, number | undefined>;
-  const projectedEpsg = geoKeys.ProjectedCSTypeGeoKey;
-  const projLinearUnit = geoKeys.ProjLinearUnitsGeoKey;
+  const geoKeys = (image.getGeoKeys?.() ?? {}) as Record<string, unknown>;
+  const projectedEpsg =
+    typeof geoKeys.ProjectedCSTypeGeoKey === 'number' ? geoKeys.ProjectedCSTypeGeoKey : undefined;
+  const projLinearUnit =
+    typeof geoKeys.ProjLinearUnitsGeoKey === 'number' ? geoKeys.ProjLinearUnitsGeoKey : undefined;
   const linearUnitToMeters =
-    projLinearUnit === 9002 || projLinearUnit === 9003 ? FT_TO_M : 1.0;
+    projLinearUnit === 9003 ? US_FT_TO_M : projLinearUnit === 9002 ? FT_TO_M : 1.0;
 
   // Vertical unit auto-detection from GeoTIFF VerticalUnitsGeoKey (9002=ft, 9003=US survey ft, 9001=m)
-  const verticalKey = geoKeys.VerticalUnitsGeoKey;
+  const verticalKey =
+    typeof geoKeys.VerticalUnitsGeoKey === 'number' ? geoKeys.VerticalUnitsGeoKey : undefined;
   const detectedUnit: 'm' | 'ft' =
     verticalUnitOverride !== 'auto'
       ? verticalUnitOverride
       : verticalKey === 9002 || verticalKey === 9003
         ? 'ft'
         : 'm';
-  const zScale = detectedUnit === 'ft' ? FT_TO_M : 1.0;
+  const zScale = detectedUnit === 'ft' ? (verticalKey === 9003 ? US_FT_TO_M : FT_TO_M) : 1.0;
+
+  const resolvedGeoProj = resolveGeoKeysToProj4(geoKeys);
 
   let rawBounds: [number, number, number, number] | null = null;
   try {
@@ -407,7 +435,7 @@ async function parseGeoTIFFDem(
   }
 
   const resolved = rawBounds
-    ? resolveBoundsToWGS84(rawBounds, projectedEpsg, linearUnitToMeters, fallbackBBox)
+    ? resolveBoundsToWGS84(rawBounds, projectedEpsg, linearUnitToMeters, fallbackBBox, resolvedGeoProj)
     : {
         bbox: { ...fallbackBBox },
         nativeBounds: undefined,

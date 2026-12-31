@@ -248,6 +248,10 @@ export interface ContourRequest {
   minorColor: string;
   indexColor: string;
   cropPolygon?: CropPolygonMask | null;
+  /** Optional loaded elevation grid (imported DEM, Terrain Comparison, or Raster Calculator output) */
+  sourceGrid?: ElevationGridData | null;
+  /** Human-readable name for the source elevation grid */
+  sourceLabel?: string;
 }
 
 export interface ProfileSample {
