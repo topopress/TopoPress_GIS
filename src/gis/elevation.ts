@@ -17,6 +17,8 @@ const USGS_3DEP_IMAGESERVER =
   'https://elevation.nationalmap.gov/arcgis/rest/services/3DEPElevation/ImageServer/exportImage';
 const USGS_3DEP_GETSAMPLES =
   'https://elevation.nationalmap.gov/arcgis/rest/services/3DEPElevation/ImageServer/getSamples';
+const USGS_3DEP_IDENTIFY =
+  'https://elevation.nationalmap.gov/arcgis/rest/services/3DEPElevation/ImageServer/identify';
 
 // Deterministic hash & smooth value noise for offline fallback terrain
 function hash2(ix: number, iy: number): number {
@@ -391,6 +393,175 @@ export async function fetchUSGS3DEPElevationGrid(
   }
 }
 
+export interface USGSPointElevationResult {
+  elevationM: number;
+  source: 'USGS 3DEP 1m DEM' | 'USGS 3DEP Seamless DEM' | 'USGS EPQS 3DEP';
+  resolutionM?: number;
+}
+
+const pointElevCache = new Map<string, USGSPointElevationResult>();
+const MAX_POINT_ELEV_CACHE = 500;
+
+function cachePointElevation(key: string, result: USGSPointElevationResult): USGSPointElevationResult {
+  if (pointElevCache.size >= MAX_POINT_ELEV_CACHE) {
+    const oldest = pointElevCache.keys().next().value;
+    if (oldest) pointElevCache.delete(oldest);
+  }
+  pointElevCache.set(key, result);
+  return result;
+}
+
+/**
+ * Query exact ground elevation (in meters) at a single WGS84 coordinate directly from the
+ * USGS 3DEP 1m Bare-Earth DEM mosaic.
+ *
+ * Strategy:
+ * 1. USGS 3DEP ImageServer/getSamples (native 1m LiDAR DEM mosaic with bilinear interpolation)
+ * 2. USGS 3DEP ImageServer/identify (point query on the same 3DEP mosaic)
+ * 3. USGS EPQS v1 JSON point query service
+ * 4. Micro Float32 GeoTIFF exportImage around the point
+ */
+export async function sampleUSGS1mElevationAtPoint(
+  lon: number,
+  lat: number,
+  signal?: AbortSignal
+): Promise<USGSPointElevationResult | null> {
+  if (!Number.isFinite(lon) || !Number.isFinite(lat)) return null;
+  const cacheKey = `${lon.toFixed(6)},${lat.toFixed(6)}`;
+  const cached = pointElevCache.get(cacheKey);
+  if (cached) return cached;
+
+  // 1. Primary: USGS 3DEP ImageServer/getSamples (hits native 1m LiDAR DEM where available)
+  try {
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => controller.abort(), 10000);
+    const onAbort = () => controller.abort();
+    signal?.addEventListener('abort', onAbort, { once: true });
+    try {
+      const body = new URLSearchParams({
+        geometry: JSON.stringify({
+          points: [[lon, lat]],
+          spatialReference: { wkid: 4326 },
+        }),
+        geometryType: 'esriGeometryMultipoint',
+        returnFirstValueOnly: 'true',
+        interpolation: 'RSP_BilinearInterpolation',
+        f: 'json',
+      });
+      const resp = await fetch(USGS_3DEP_GETSAMPLES, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: body.toString(),
+        signal: controller.signal,
+      });
+      if (resp.ok) {
+        const json = (await resp.json()) as USGSGetSamplesResponse;
+        const first = Array.isArray(json?.samples) ? json.samples[0] : undefined;
+        const val = first ? Number(first.value) : NaN;
+        if (Number.isFinite(val) && val > -500 && val < 9000) {
+          const resM = typeof first?.resolution === 'number' && first.resolution > 0 ? first.resolution : undefined;
+          const source: USGSPointElevationResult['source'] =
+            resM !== undefined && resM <= 2.5 ? 'USGS 3DEP 1m DEM' : 'USGS 3DEP Seamless DEM';
+          return cachePointElevation(cacheKey, {
+            elevationM: val,
+            source,
+            resolutionM: resM,
+          });
+        }
+      }
+    } finally {
+      window.clearTimeout(timer);
+      signal?.removeEventListener('abort', onAbort);
+    }
+  } catch {
+    if (signal?.aborted) return null;
+  }
+
+  // 2. Secondary: USGS 3DEP ImageServer/identify
+  try {
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => controller.abort(), 8000);
+    const onAbort = () => controller.abort();
+    signal?.addEventListener('abort', onAbort, { once: true });
+    try {
+      const geom = encodeURIComponent(
+        JSON.stringify({ x: lon, y: lat, spatialReference: { wkid: 4326 } })
+      );
+      const url =
+        `${USGS_3DEP_IDENTIFY}?geometry=${geom}&geometryType=esriGeometryPoint` +
+        `&returnGeometry=false&returnCatalogItems=false&returnPixelValues=true&f=json`;
+      const resp = await fetch(url, { signal: controller.signal });
+      if (resp.ok) {
+        const data = (await resp.json()) as { value?: string | number };
+        const val = Number(data?.value);
+        if (Number.isFinite(val) && val > -500 && val < 9000) {
+          return cachePointElevation(cacheKey, {
+            elevationM: val,
+            source: 'USGS 3DEP 1m DEM',
+          });
+        }
+      }
+    } finally {
+      window.clearTimeout(timer);
+      signal?.removeEventListener('abort', onAbort);
+    }
+  } catch {
+    if (signal?.aborted) return null;
+  }
+
+  // 3. Tertiary: USGS EPQS v1 JSON service
+  try {
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => controller.abort(), 8000);
+    const onAbort = () => controller.abort();
+    signal?.addEventListener('abort', onAbort, { once: true });
+    try {
+      const url = `https://epqs.nationalmap.gov/v1/json?x=${lon.toFixed(6)}&y=${lat.toFixed(6)}&wkid=4326&units=Meters&includeDate=false`;
+      const resp = await fetch(url, { signal: controller.signal });
+      if (resp.ok) {
+        const data = (await resp.json()) as { value?: number | string };
+        const val = Number(data.value);
+        if (Number.isFinite(val) && val > -500 && val < 9000) {
+          return cachePointElevation(cacheKey, {
+            elevationM: val,
+            source: 'USGS EPQS 3DEP',
+          });
+        }
+      }
+    } finally {
+      window.clearTimeout(timer);
+      signal?.removeEventListener('abort', onAbort);
+    }
+  } catch {
+    if (signal?.aborted) return null;
+  }
+
+  // 4. Micro Float32 GeoTIFF export around the exact point (~16m x 16m patch at ~2m cells)
+  if (!signal?.aborted) {
+    const cosLat = Math.max(0.15, Math.cos((lat * Math.PI) / 180));
+    const dLat = 8 / 110975;
+    const dLon = 8 / (111320 * cosLat);
+    const microGrid = await fetchUSGS3DEPElevationGrid(
+      { minLon: lon - dLon, maxLon: lon + dLon, minLat: lat - dLat, maxLat: lat + dLat },
+      8,
+      8,
+      signal,
+      'bilinear'
+    );
+    if (microGrid) {
+      const val = sampleGridElevationM(microGrid, lon, lat);
+      if (Number.isFinite(val) && val > -500 && val < 9000) {
+        return cachePointElevation(cacheKey, {
+          elevationM: val,
+          source: 'USGS 3DEP 1m DEM',
+        });
+      }
+    }
+  }
+
+  return null;
+}
+
 /**
  * Live USGS 3DEP Elevation Point Query Service (EPQS) probe
  */
@@ -398,21 +569,9 @@ export async function probeUSGS3DEPLive(lon: number, lat: number): Promise<{
   elevationM: number;
   source: 'USGS-3DEP-Live' | 'Synthetic-3DEP-Fallback';
 }> {
-  try {
-    const controller = new AbortController();
-    const timer = window.setTimeout(() => controller.abort(), 3000);
-    const url = `https://epqs.nationalmap.gov/v1/json?x=${lon.toFixed(6)}&y=${lat.toFixed(6)}&wkid=4326&units=Meters&includeDate=false`;
-    const resp = await fetch(url, { signal: controller.signal });
-    window.clearTimeout(timer);
-    if (resp.ok) {
-      const data = (await resp.json()) as { value?: number | string };
-      const val = Number(data.value);
-      if (Number.isFinite(val) && val > -500 && val < 9000) {
-        return { elevationM: val, source: 'USGS-3DEP-Live' };
-      }
-    }
-  } catch {
-    // Expected when offline or outside coverage
+  const live = await sampleUSGS1mElevationAtPoint(lon, lat);
+  if (live) {
+    return { elevationM: live.elevationM, source: 'USGS-3DEP-Live' };
   }
   return {
     elevationM: sampleSyntheticElevationM(lon, lat),
@@ -805,8 +964,9 @@ export async function generateContours3DEP(req: ContourRequest): Promise<{
           coordinates: coords,
         },
         properties: {
-          elevation_m: Number(level.toFixed(1)),
-          elevation_ft: Math.round(level / 0.3048),
+          ...(req.intervalUnit === 'ft'
+            ? { elevation_ft: Number((level / 0.3048).toFixed(1)) }
+            : { elevation_m: Number(level.toFixed(1)) }),
           label: req.intervalUnit === 'ft' ? `${Math.round(level / 0.3048)} ft` : `${level.toFixed(1)} m`,
           contour_type: isIndex ? 'Index' : 'Intermediate',
           source: grid.source,

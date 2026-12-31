@@ -26,8 +26,11 @@ import {
   type TerrainOverlaySelection,
   type VectorElevationMode,
 } from '../gis/terrainTexture';
+import { export3DSceneToSLPK } from '../gis/slpkExporter';
+import { triggerBrowserDownload } from '../gis/formats';
 
 interface TerrainViewport3DProps {
+  projectName?: string;
   layers: GISLayer[];
   center: LonLat;
   zoom: number;
@@ -41,6 +44,7 @@ interface TerrainViewport3DProps {
   profilePoints?: ProfilePoint[];
   hoveredProfilePoint?: ProfileSample | null;
   onSelectBookmark: (bm: Bookmark) => void;
+  onNotify?: (msg: string) => void;
 }
 
 const isSoftwareGl = (() => {
@@ -80,6 +84,7 @@ function disposeObject3D(obj: THREE.Object3D): void {
 }
 
 export const TerrainViewport3D: React.FC<TerrainViewport3DProps> = ({
+  projectName = 'TopoPress_3D_Scene',
   layers,
   center,
   zoom,
@@ -93,10 +98,17 @@ export const TerrainViewport3D: React.FC<TerrainViewport3DProps> = ({
   profilePoints = [],
   hoveredProfilePoint = null,
   onSelectBookmark,
+  onNotify,
 }) => {
   const mountRef = useRef<HTMLDivElement>(null);
   const [hudOpen, setHudOpen] = useState(true);
   const [vectorDrawerOpen, setVectorDrawerOpen] = useState(false);
+  const [slpkDrawerOpen, setSlpkDrawerOpen] = useState(false);
+  const [slpkLayerName, setSlpkLayerName] = useState<string>(projectName);
+  const [slpkUseVisualZ, setSlpkUseVisualZ] = useState(false);
+  const [slpkIncludePlinth, setSlpkIncludePlinth] = useState(true);
+  const [slpkExporting, setSlpkExporting] = useState(false);
+  const [slpkStatus, setSlpkStatus] = useState<string | null>(null);
   const [webglError, setWebglError] = useState<string | null>(null);
   const [demGrid, setDemGrid] = useState<ElevationGrid | null>(null);
   const [demLoading, setDemLoading] = useState(false);
@@ -899,7 +911,8 @@ export const TerrainViewport3D: React.FC<TerrainViewport3DProps> = ({
     );
   }
 
-  const activeVectorCount = vectorLayers.filter((l) => isVectorVisibleIn3D(l)).length;
+  const visibleVectorLayers = vectorLayers.filter((l) => isVectorVisibleIn3D(l));
+  const activeVectorCount = visibleVectorLayers.length;
   const activeResTier = DEM_RES_TIERS[Math.max(0, Math.min(DEM_RES_TIERS.length - 1, demResTier))];
   const demGsdLabel = (() => {
     if (!demGrid) return '';
@@ -913,6 +926,44 @@ export const TerrainViewport3D: React.FC<TerrainViewport3DProps> = ({
         ? `${gsdM.toFixed(0)}m/px`
         : `${gsdM.toFixed(1)}m/px`;
   })();
+
+  const handleExportSlpk = async () => {
+    if (!demGrid || slpkExporting) return;
+    setSlpkExporting(true);
+    setSlpkStatus('Preparing 3D terrain scene...');
+    try {
+      const result = await export3DSceneToSLPK({
+        layerName: slpkLayerName.trim() || projectName || 'TopoPress_3D_Terrain',
+        demGrid,
+        overlayCanvas: matchedOverlayCanvas,
+        shaderMode,
+        isDarkTheme,
+        verticalExaggeration: slpkUseVisualZ ? verticalExaggeration : 1.0,
+        includePlinth: slpkIncludePlinth,
+        includeVectors: showVectors3D && visibleVectorLayers.length > 0,
+        vectorLayers: visibleVectorLayers,
+        vectorElevModes,
+        profileLine,
+        profilePoints,
+        onProgress: (stage) => setSlpkStatus(stage),
+      });
+
+      triggerBrowserDownload(result.blob, result.filename);
+      const sizeMb = (result.sizeBytes / (1024 * 1024)).toFixed(2);
+      const totalTris = (result.terrainTriangles + result.overlayTriangles).toLocaleString();
+      const summary = `Exported ${result.filename} (${sizeMb} MB · ${totalTris} triangles${
+        result.vectorFeatureCount > 0 ? ` · ${result.vectorFeatureCount} 3D features` : ''
+      })`;
+      setSlpkStatus(summary);
+      onNotify?.(summary);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'SLPK export failed';
+      setSlpkStatus(`Error: ${msg}`);
+      onNotify?.(`SLPK export failed: ${msg}`);
+    } finally {
+      setSlpkExporting(false);
+    }
+  };
 
   return (
     <div className="relative w-full h-full overflow-hidden select-none">
@@ -1047,6 +1098,117 @@ export const TerrainViewport3D: React.FC<TerrainViewport3DProps> = ({
           </div>
         )}
 
+        {/* Expandable Export 3D Scene to .SLPK Drawer */}
+        {hudOpen && slpkDrawerOpen && (
+          <div className="mb-1.5 w-[min(460px,92vw)] rounded bg-slate-950/95 border border-slate-700 text-slate-100 text-xs shadow-2xl p-3 space-y-2.5">
+            <div className="flex items-center justify-between gap-2 pb-1.5 border-b border-slate-800">
+              <div className="font-semibold text-slate-100">
+                Export 3D Scene to Esri I3S (.slpk)
+              </div>
+              <button
+                type="button"
+                onClick={() => setSlpkDrawerOpen(false)}
+                className="px-1.5 py-0.5 rounded text-slate-400 hover:text-white text-[11px]"
+                title="Close SLPK Export Panel"
+              >
+                ✕
+              </button>
+            </div>
+
+            <div className="space-y-2">
+              <label className="block space-y-1">
+                <span className="text-[11px] text-slate-400">Scene Layer Name</span>
+                <input
+                  type="text"
+                  value={slpkLayerName}
+                  onChange={(e) => setSlpkLayerName(e.target.value)}
+                  placeholder="TopoPress_3D_Scene"
+                  className="w-full px-2 py-1 rounded bg-slate-900 border border-slate-700 text-slate-100 text-xs focus:outline-none focus:border-emerald-500"
+                />
+              </label>
+
+              <div className="grid grid-cols-2 gap-2">
+                <label className="flex items-center gap-1.5 cursor-pointer px-2 py-1.5 rounded bg-slate-900/80 border border-slate-800">
+                  <input
+                    type="radio"
+                    name="slpk-zscale"
+                    checked={!slpkUseVisualZ}
+                    onChange={() => setSlpkUseVisualZ(false)}
+                    className="accent-emerald-500"
+                  />
+                  <div>
+                    <div className="text-[11px] font-medium text-slate-100">True 1.0× Elevation</div>
+                    <div className="text-[10px] text-slate-400">Real-world WGS84 meters</div>
+                  </div>
+                </label>
+                <label className="flex items-center gap-1.5 cursor-pointer px-2 py-1.5 rounded bg-slate-900/80 border border-slate-800">
+                  <input
+                    type="radio"
+                    name="slpk-zscale"
+                    checked={slpkUseVisualZ}
+                    onChange={() => setSlpkUseVisualZ(true)}
+                    className="accent-emerald-500"
+                  />
+                  <div>
+                    <div className="text-[11px] font-medium text-slate-100">
+                      Current {verticalExaggeration.toFixed(1)}× Z-Scale
+                    </div>
+                    <div className="text-[10px] text-slate-400">Matches 3D view relief</div>
+                  </div>
+                </label>
+              </div>
+
+              <label className="flex items-center gap-2 text-[11px] text-slate-200 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={slpkIncludePlinth}
+                  onChange={(e) => setSlpkIncludePlinth(e.target.checked)}
+                  className="accent-emerald-500"
+                />
+                <span>Include 3D geological base plinth block</span>
+              </label>
+
+              <div className="rounded bg-slate-900/70 border border-slate-800 px-2.5 py-1.5 text-[10.5px] font-mono text-slate-300 space-y-0.5">
+                <div>
+                  Surface: {demGrid ? `${demGrid.cols}×${demGrid.rows} DEM (${((demGrid.cols - 1) * (demGrid.rows - 1) * 2).toLocaleString()} tris)` : 'Loading...'}
+                </div>
+                <div>
+                  Texture: {matchedOverlayCanvas ? `${overlayLabel} (${matchedOverlayCanvas.width}×${matchedOverlayCanvas.height})` : `Baked 3DEP ${shaderMode} shader`}
+                </div>
+                <div>
+                  Overlays: {showVectors3D ? `${activeVectorCount} vector layer${activeVectorCount === 1 ? '' : 's'}` : 'Vectors hidden'}
+                  {profileLine ? ' + 3D Profile Line' : ''}
+                  {profilePoints.length > 0 ? ` (${profilePoints.length} pins)` : ''}
+                </div>
+              </div>
+
+              {slpkStatus && (
+                <div className="text-[11px] text-emerald-300 font-mono truncate" title={slpkStatus}>
+                  {slpkStatus}
+                </div>
+              )}
+
+              <div className="flex items-center justify-end gap-2 pt-0.5">
+                <button
+                  type="button"
+                  onClick={() => setSlpkDrawerOpen(false)}
+                  className="px-2.5 py-1 rounded border border-slate-700 bg-slate-900 hover:bg-slate-800 text-slate-300 text-[11px]"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  disabled={!demGrid || demLoading || slpkExporting}
+                  onClick={() => void handleExportSlpk()}
+                  className="px-3 py-1 rounded bg-emerald-600 hover:bg-emerald-500 disabled:opacity-40 text-white font-medium text-[11px] transition-colors"
+                >
+                  {slpkExporting ? 'Exporting .slpk...' : 'Download .SLPK'}
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
+
         <button
           type="button"
           onClick={() => setHudOpen((o) => !o)}
@@ -1086,7 +1248,10 @@ export const TerrainViewport3D: React.FC<TerrainViewport3DProps> = ({
             {/* Vector Layers Overlay & Elevation/Drape Button */}
             <button
               type="button"
-              onClick={() => setVectorDrawerOpen((o) => !o)}
+              onClick={() => {
+                setSlpkDrawerOpen(false);
+                setVectorDrawerOpen((o) => !o);
+              }}
               className={`px-2 py-0.5 rounded border text-[11px] font-medium whitespace-nowrap transition-colors ${
                 vectorDrawerOpen
                   ? 'bg-emerald-600 text-white border-emerald-500'
@@ -1151,6 +1316,28 @@ export const TerrainViewport3D: React.FC<TerrainViewport3DProps> = ({
                 ))}
               </div>
             )}
+
+            {/* Export 3D Scene to .SLPK */}
+            <div className="border-l border-slate-700 pl-2.5">
+              <button
+                type="button"
+                disabled={!demGrid}
+                onClick={() => {
+                  setVectorDrawerOpen(false);
+                  if (!slpkDrawerOpen) setSlpkLayerName(projectName);
+                  setSlpkStatus(null);
+                  setSlpkDrawerOpen((o) => !o);
+                }}
+                title="Export the 3D terrain mesh, draped texture, visible 3D vectors, and profile overlays as an Esri I3S Scene Layer Package (.slpk)"
+                className={`px-2.5 py-0.5 rounded border text-[11px] font-semibold whitespace-nowrap transition-colors disabled:opacity-40 ${
+                  slpkDrawerOpen
+                    ? 'bg-emerald-600 text-white border-emerald-500'
+                    : 'bg-emerald-600/20 hover:bg-emerald-600/35 text-emerald-300 border-emerald-500/60'
+                }`}
+              >
+                Export .SLPK {slpkDrawerOpen ? '▾' : '▴'}
+              </button>
+            </div>
           </div>
         )}
       </div>

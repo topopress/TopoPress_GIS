@@ -11,8 +11,10 @@ import type {
   BBox,
   ElevationGridData,
   GeoFeature,
+  GeoreferencedImageData,
   GISLayer,
   LonLat,
+  MBTilesLayerInfo,
   RasterShaderConfig,
   SymbologyRule,
 } from './types';
@@ -27,6 +29,7 @@ import {
 } from './crs';
 import { computeTerrainDerivatives, sampleSyntheticElevationM } from './elevation';
 import { renderElevationGridToCanvas } from './demCompare';
+import { getLocalMBTileCached, requestLocalMBTile } from './mbtilesStore';
 import { tileCache } from './onlineCatalog';
 
 export interface MapViewportState {
@@ -171,6 +174,179 @@ function renderElevationGridLayer(
 
   ctx.imageSmoothingEnabled = drawW > grid.cols * 2;
   ctx.drawImage(cached.canvas, x1, y1, drawW, drawH);
+}
+
+/**
+ * Render a local georeferenced JPG/PNG + World File (.jgw/.pgw/.wld) raster layer,
+ * supporting both north-up and rotated/skewed affine world files.
+ */
+function renderGeoreferencedImageLayer(
+  ctx: CanvasRenderingContext2D,
+  vp: MapViewportState,
+  imgData: GeoreferencedImageData
+): void {
+  const { image, width, height, bbox, corners, hasRotation } = imgData;
+  if (!image.complete || width < 1 || height < 1) return;
+
+  const [bx1, by1] = lonLatToScreen([bbox.minLon, bbox.maxLat], vp);
+  const [bx2, by2] = lonLatToScreen([bbox.maxLon, bbox.minLat], vp);
+  if (bx2 < 0 || by2 < 0 || bx1 > vp.width || by1 > vp.height) return;
+
+  ctx.imageSmoothingEnabled = true;
+  ctx.imageSmoothingQuality = 'high';
+
+  if (!hasRotation) {
+    const drawW = bx2 - bx1;
+    const drawH = by2 - by1;
+    if (drawW <= 0.5 || drawH <= 0.5) return;
+    ctx.drawImage(image, bx1, by1, drawW, drawH);
+    return;
+  }
+
+  // Full affine draw for rotated/skewed world files using Top-Left, Top-Right, and Bottom-Left corners
+  const [x0, y0] = lonLatToScreen(corners[0], vp); // top-left
+  const [x1, y1] = lonLatToScreen(corners[1], vp); // top-right
+  const [x3, y3] = lonLatToScreen(corners[3], vp); // bottom-left
+
+  ctx.save();
+  ctx.transform(
+    (x1 - x0) / width,
+    (y1 - y0) / width,
+    (x3 - x0) / height,
+    (y3 - y0) / height,
+    x0,
+    y0
+  );
+  ctx.drawImage(image, 0, 0, width, height);
+  ctx.restore();
+}
+
+/**
+ * Render tiles directly from an imported local `.mbtiles` SQLite archive.
+ * Automatically picks the optimal available zoom level, clips queries to the archive's
+ * geographic bounds, and draws cached ancestor tiles smoothly while decoding.
+ */
+function renderLocalMBTilesLayer(
+  ctx: CanvasRenderingContext2D,
+  vp: MapViewportState,
+  mb: MBTilesLayerInfo,
+  onTileLoaded?: () => void
+): void {
+  const { archiveId, availableZooms, bounds } = mb;
+  if (availableZooms.length === 0) return;
+
+  // Quick viewport-vs-archive bounds cull
+  const [bx1, by1] = lonLatToScreen([bounds.minLon, bounds.maxLat], vp);
+  const [bx2, by2] = lonLatToScreen([bounds.maxLon, bounds.minLat], vp);
+  if (bx2 < 0 || by2 < 0 || bx1 > vp.width || by1 > vp.height) return;
+
+  // Choose highest available zoom <= round(vp.zoom), or lowest available zoom if zoomed far out
+  const targetZ = Math.round(vp.zoom);
+  let z = availableZooms[0];
+  for (const az of availableZooms) {
+    if (az <= targetZ) z = az;
+    else break;
+  }
+
+  const worldTiles = Math.pow(2, z);
+  const scaleDiff = Math.pow(2, vp.zoom - z);
+  const tileSizeScreen = 256 * scaleDiff;
+  const centerPxZ = lonLatToTilePixel(vp.center[0], vp.center[1], z);
+
+  const halfW = vp.width / 2 / scaleDiff;
+  const halfH = vp.height / 2 / scaleDiff;
+
+  // Viewport tile range
+  const vpMinTx = Math.max(0, Math.floor((centerPxZ.x - halfW) / 256));
+  const vpMaxTx = Math.min(worldTiles - 1, Math.floor((centerPxZ.x + halfW) / 256));
+  const vpMinTy = Math.max(0, Math.floor((centerPxZ.y - halfH) / 256));
+  const vpMaxTy = Math.min(worldTiles - 1, Math.floor((centerPxZ.y + halfH) / 256));
+
+  // Archive bounds tile range (pad by 1 tile to prevent edge clipping)
+  const clampedMinLat = Math.max(-85.05, Math.min(85.05, bounds.minLat));
+  const clampedMaxLat = Math.max(-85.05, Math.min(85.05, bounds.maxLat));
+  const nwPx = lonLatToTilePixel(bounds.minLon, clampedMaxLat, z);
+  const sePx = lonLatToTilePixel(bounds.maxLon, clampedMinLat, z);
+  const archMinTx = Math.max(0, Math.floor(nwPx.x / 256) - 1);
+  const archMaxTx = Math.min(worldTiles - 1, Math.floor(sePx.x / 256) + 1);
+  const archMinTy = Math.max(0, Math.floor(nwPx.y / 256) - 1);
+  const archMaxTy = Math.min(worldTiles - 1, Math.floor(sePx.y / 256) + 1);
+
+  const minTx = Math.max(vpMinTx, archMinTx);
+  const maxTx = Math.min(vpMaxTx, archMaxTx);
+  const minTy = Math.max(vpMinTy, archMinTy);
+  const maxTy = Math.min(vpMaxTy, archMaxTy);
+
+  if (maxTx < minTx || maxTy < minTy) return;
+
+  // Safety cap if user zooms far out on a high-zoom-only archive (> 400 tiles would be tiny dots)
+  const tileTotal = (maxTx - minTx + 1) * (maxTy - minTy + 1);
+  if (tileTotal > 400) {
+    // Draw subtle footprint indicator so user knows where the high-zoom MBTiles archive sits
+    ctx.save();
+    ctx.fillStyle = 'rgba(16, 185, 129, 0.16)';
+    ctx.strokeStyle = '#10b981';
+    ctx.lineWidth = 1.5;
+    ctx.setLineDash([4, 3]);
+    ctx.fillRect(bx1, by1, Math.max(4, bx2 - bx1), Math.max(4, by2 - by1));
+    ctx.strokeRect(bx1, by1, Math.max(4, bx2 - bx1), Math.max(4, by2 - by1));
+    ctx.restore();
+    return;
+  }
+
+  ctx.imageSmoothingEnabled = true;
+  ctx.imageSmoothingQuality = 'high';
+
+  const drawAncestor = (
+    childZ: number,
+    childX: number,
+    childY: number,
+    dx: number,
+    dy: number,
+    dw: number,
+    dh: number
+  ): boolean => {
+    for (let i = availableZooms.length - 1; i >= 0; i--) {
+      const az = availableZooms[i];
+      if (az >= childZ) continue;
+      if (childZ - az > 6) break;
+      const factor = Math.pow(2, childZ - az);
+      const ax = Math.floor(childX / factor);
+      const ay = Math.floor(childY / factor);
+      const anc = getLocalMBTileCached(archiveId, az, ax, ay);
+      if (anc?.status === 'loaded' && anc.img) {
+        const imgW = anc.img.naturalWidth || 256;
+        const imgH = anc.img.naturalHeight || 256;
+        const subX = ((childX % factor) / factor) * imgW;
+        const subY = ((childY % factor) / factor) * imgH;
+        try {
+          ctx.drawImage(anc.img, subX, subY, imgW / factor, imgH / factor, dx, dy, dw, dh);
+          return true;
+        } catch {
+          return false;
+        }
+      }
+    }
+    return false;
+  };
+
+  for (let ty = minTy; ty <= maxTy; ty++) {
+    for (let tx = minTx; tx <= maxTx; tx++) {
+      const entry = requestLocalMBTile(archiveId, z, tx, ty, () => onTileLoaded?.());
+      const sx = (tx * 256 - centerPxZ.x) * scaleDiff + vp.width / 2;
+      const sy = (ty * 256 - centerPxZ.y) * scaleDiff + vp.height / 2;
+      const drawSize = tileSizeScreen + 0.6;
+      if (entry.status === 'loaded' && entry.img) {
+        try {
+          ctx.drawImage(entry.img, sx, sy, drawSize, drawSize);
+        } catch {
+          // ignore decode error
+        }
+      } else {
+        drawAncestor(z, tx, ty, sx, sy, drawSize, drawSize);
+      }
+    }
+  }
 }
 
 function renderTerrainRasterLayer(
@@ -489,12 +665,18 @@ export function renderMapScene(
           }
         }
       }
-    } else if (layer.kind === 'raster' && layer.rasterShader) {
-      if (layer.elevationGrid) {
-        const isDiff = Boolean(layer.metadata?.['Comparison Operation']?.includes('Difference'));
-        renderElevationGridLayer(ctx, vp, layer.elevationGrid, layer.rasterShader, isDiff);
-      } else {
-        renderTerrainRasterLayer(ctx, vp, layer.rasterShader, opts.highRes ? 2 : 4);
+    } else if (layer.kind === 'raster') {
+      if (layer.mbtiles) {
+        renderLocalMBTilesLayer(ctx, vp, layer.mbtiles, onTileLoaded);
+      } else if (layer.georeferencedImage) {
+        renderGeoreferencedImageLayer(ctx, vp, layer.georeferencedImage);
+      } else if (layer.rasterShader) {
+        if (layer.elevationGrid) {
+          const isDiff = Boolean(layer.metadata?.['Comparison Operation']?.includes('Difference'));
+          renderElevationGridLayer(ctx, vp, layer.elevationGrid, layer.rasterShader, isDiff);
+        } else {
+          renderTerrainRasterLayer(ctx, vp, layer.rasterShader, opts.highRes ? 2 : 4);
+        }
       }
     } else if (layer.kind === 'vector' && layer.features) {
       const sym = layer.symbology;

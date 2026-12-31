@@ -13,10 +13,12 @@ import type {
   GeometryType,
   GISLayer,
   LonLat,
+  UnitsSystem,
   WebProjectManifest,
 } from './types';
 import { sampleElevationGrid } from './elevation';
 import { pointInCropMask } from './polygonCrop';
+import { elevationAttributeForUnits } from './geoprocessing';
 
 export interface FormatRegistryItem {
   id: string;
@@ -908,7 +910,7 @@ function extractKmlGeometries(
   return results;
 }
 
-function parseKmlFeatures(text: string): GeoFeature[] {
+function parseKmlFeatures(text: string, units: UnitsSystem = 'metric'): GeoFeature[] {
   const doc = parseKmlXmlDocument(text);
   const features: GeoFeature[] = [];
 
@@ -1069,10 +1071,13 @@ function parseKmlFeatures(text: string): GeoFeature[] {
     const geoms = extractKmlGeometries(pm);
     geoms.forEach((g, partIdx) => {
       const featProps: Record<string, string | number | boolean | null> = { ...props };
-      if (g.zVals.length > 0 && !Object.keys(featProps).some((k) => k.toLowerCase() === 'elevation_m')) {
-        featProps.elevation_m = Number(
-          (g.zVals.reduce((s, v) => s + v, 0) / g.zVals.length).toFixed(2)
-        );
+      const hasElevAttr = Object.keys(featProps).some((k) =>
+        ['elevation_m', 'elevation_ft', 'elev_m', 'elev_ft'].includes(k.toLowerCase())
+      );
+      if (g.zVals.length > 0 && !hasElevAttr) {
+        const avgElevM = g.zVals.reduce((s, v) => s + v, 0) / g.zVals.length;
+        const elevAttr = elevationAttributeForUnits(avgElevM, units);
+        featProps[elevAttr.key] = elevAttr.value;
       }
       features.push({
         id: geoms.length > 1 ? `kml-${idx + 1}-${partIdx + 1}` : `kml-${idx + 1}`,
@@ -1086,7 +1091,11 @@ function parseKmlFeatures(text: string): GeoFeature[] {
 }
 
 /** Parse an imported binary KMZ archive (extracting its embedded KML) into a GISLayer */
-export async function parseImportedKMZFile(filename: string, data: ArrayBuffer): Promise<GISLayer> {
+export async function parseImportedKMZFile(
+  filename: string,
+  data: ArrayBuffer,
+  units: UnitsSystem = 'metric'
+): Promise<GISLayer> {
   const zip = await JSZip.loadAsync(data);
   const kmlNames = Object.keys(zip.files).filter(
     (name) => !zip.files[name].dir && name.toLowerCase().endsWith('.kml')
@@ -1099,7 +1108,7 @@ export async function parseImportedKMZFile(filename: string, data: ArrayBuffer):
     kmlNames.find((n) => n.toLowerCase() === 'doc.kml' || n.toLowerCase().endsWith('/doc.kml')) ??
     kmlNames[0];
   const kmlText = await zip.files[primaryName].async('string');
-  const layer = parseImportedVectorFile(filename.replace(/\.kmz$/i, '.kml'), kmlText);
+  const layer = parseImportedVectorFile(filename.replace(/\.kmz$/i, '.kml'), kmlText, units);
   return {
     ...layer,
     name: filename.replace(/\.[^.]+$/, ''),
@@ -1108,7 +1117,11 @@ export async function parseImportedKMZFile(filename: string, data: ArrayBuffer):
 }
 
 /** Parse imported GeoJSON, KML, GPX, or CSV/WKT text into a new GISLayer */
-export function parseImportedVectorFile(filename: string, text: string): GISLayer {
+export function parseImportedVectorFile(
+  filename: string,
+  text: string,
+  units: UnitsSystem = 'metric'
+): GISLayer {
   const lower = filename.toLowerCase();
   const baseName = filename.replace(/\.[^.]+$/, '');
   const features: GeoFeature[] = [];
@@ -1131,7 +1144,7 @@ export function parseImportedVectorFile(filename: string, text: string): GISLaye
     });
   } else if (lower.endsWith('.kml')) {
     format = 'KML';
-    features.push(...parseKmlFeatures(text));
+    features.push(...parseKmlFeatures(text, units));
   } else if (lower.endsWith('.gpx')) {
     format = 'GPX';
     const doc = new DOMParser().parseFromString(text, 'application/xml');
@@ -1144,7 +1157,10 @@ export function parseImportedVectorFile(filename: string, text: string): GISLaye
         const props: Record<string, string | number> = {
           name: w.querySelector('name')?.textContent ?? `Waypoint ${idx + 1}`,
         };
-        if (Number.isFinite(ele)) props.elevation_m = Number(ele.toFixed(2));
+        if (Number.isFinite(ele)) {
+          const elevAttr = elevationAttributeForUnits(ele, units);
+          props[elevAttr.key] = elevAttr.value;
+        }
         features.push({
           id: `gpx-wpt-${idx + 1}`,
           geometry: {
@@ -1173,7 +1189,9 @@ export function parseImportedVectorFile(filename: string, text: string): GISLaye
         name: t.querySelector('name')?.textContent ?? `GPS Track ${idx + 1}`,
       };
       if (eles.length > 0) {
-        props.elevation_m = Number((eles.reduce((s, v) => s + v, 0) / eles.length).toFixed(2));
+        const avgEleM = eles.reduce((s, v) => s + v, 0) / eles.length;
+        const elevAttr = elevationAttributeForUnits(avgEleM, units);
+        props[elevAttr.key] = elevAttr.value;
       }
       if (pts.length >= 2) {
         features.push({
@@ -1209,7 +1227,10 @@ export function parseImportedVectorFile(filename: string, text: string): GISLaye
           const m = cols[wktIdx].match(/POINT\s*(?:Z\s*)?\(\s*([-\d.]+)\s+([-\d.]+)(?:\s+([-\d.]+))?\s*\)/i);
           if (m) {
             const z = m[3] !== undefined ? Number(m[3]) : NaN;
-            if (Number.isFinite(z)) props.elevation_m = z;
+            if (Number.isFinite(z)) {
+              const elevAttr = elevationAttributeForUnits(z, units);
+              props[elevAttr.key] = elevAttr.value;
+            }
             features.push({
               id: `csv-${idx + 1}`,
               geometry: {

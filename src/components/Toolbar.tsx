@@ -211,7 +211,7 @@ export const Toolbar: React.FC<ToolbarProps> = ({
               <span>DEM Compare</span>
             </ToolBtn>
             <ToolBtn
-              title="Buffer active/selected vector layer (+150m)"
+              title="Buffer active/selected vector layer"
               onClick={() => onVectorOp('buffer')}
             >
               <Layers className="w-3.5 h-3.5" />

@@ -5,6 +5,7 @@ import {
   ChevronDown,
   ChevronUp,
   Crosshair,
+  Grid2x2,
   GripHorizontal,
   Layers,
   MapPin,
@@ -48,9 +49,8 @@ interface TerrainProfileModalProps {
 
 const FT_PER_M = 3.28084;
 
-function niceTickStep(span: number, targetTicks: number): number {
-  if (!Number.isFinite(span) || span <= 0) return 1;
-  const rough = span / Math.max(2, targetTicks);
+function niceStepFromRough(rough: number): number {
+  if (!Number.isFinite(rough) || rough <= 0) return 1;
   const mag = Math.pow(10, Math.floor(Math.log10(rough)));
   const norm = rough / mag;
   if (norm <= 1.5) return 1 * mag;
@@ -59,14 +59,184 @@ function niceTickStep(span: number, targetTicks: number): number {
   return 10 * mag;
 }
 
+function niceTickStep(span: number, targetTicks: number): number {
+  if (!Number.isFinite(span) || span <= 0) return 1;
+  return niceStepFromRough(span / Math.max(2, targetTicks));
+}
+
 function buildTicks(minVal: number, maxVal: number, targetTicks: number): number[] {
   const step = niceTickStep(maxVal - minVal, targetTicks);
   const start = Math.ceil(minVal / step) * step;
   const ticks: number[] = [];
   for (let v = start; v <= maxVal + step * 1e-6 && ticks.length < 30; v += step) {
-    ticks.push(Math.abs(v) < 1e-9 ? 0 : v);
+    ticks.push(Math.abs(v) < 1e-9 ? 0 : Number(v.toFixed(6)));
   }
   return ticks;
+}
+
+interface ProfileChartLayout {
+  plotLeft: number;
+  plotTop: number;
+  plotW: number;
+  plotH: number;
+  chartMinM: number;
+  chartMaxM: number;
+  yTicksDisp: number[];
+  xTicksDisp: number[];
+  xDivisorM: number;
+  xUnitLabel: string;
+  yUnitLabel: string;
+  verticalExaggeration: number;
+  squareGridStepDisp: number | null;
+  toX: (distM: number) => number;
+  toY: (elevM: number) => number;
+}
+
+/**
+ * Compute chart plot frame, axis ticks, and coordinate transforms for either:
+ * - Auto Fit mode (fills plot area cleanly; reports actual Vertical Exaggeration)
+ * - 1:1 Square Grid mode (identical px/ft or px/m on both axes and identical grid step
+ *   on X and Y so every grid cell is a geometric square and slopes display at true angle)
+ */
+function computeProfileChartLayout(opts: {
+  totalDistM: number;
+  rawMinM: number;
+  rawMaxM: number;
+  units: UnitsSystem;
+  availLeft: number;
+  availTop: number;
+  availW: number;
+  availH: number;
+  squareGrid1to1: boolean;
+  targetYTicks: number;
+  targetXTicks: number;
+}): ProfileChartLayout {
+  const {
+    totalDistM,
+    rawMinM,
+    rawMaxM,
+    units,
+    availLeft,
+    availTop,
+    availW,
+    availH,
+    squareGrid1to1,
+    targetYTicks,
+    targetXTicks,
+  } = opts;
+
+  const safeDistM = Math.max(1, totalDistM);
+  const linearScale = units === 'imperial' ? FT_PER_M : 1;
+  const yUnitLabel = units === 'imperial' ? 'ft' : 'm';
+
+  if (squareGrid1to1) {
+    const totalDistLin = Math.max(1, safeDistM * linearScale);
+    const rawMinLin = rawMinM * linearScale;
+    const rawMaxLin = rawMaxM * linearScale;
+    const reliefLin = Math.max(0, rawMaxLin - rawMinLin);
+    const minElevSpanLin = Math.max(reliefLin * 1.38, units === 'imperial' ? 20 : 10);
+
+    // Single uniform pixels-per-foot (or pixels-per-meter) scale for both X and Y
+    const pxPerLin = Math.min(availW / totalDistLin, availH / minElevSpanLin);
+    const plotW = totalDistLin * pxPerLin;
+    const plotH = availH;
+    const plotLeft = availLeft + (availW - plotW) / 2;
+    const plotTop = availTop;
+
+    const elevSpanLin = plotH / pxPerLin;
+    const extraLin = Math.max(0, elevSpanLin - reliefLin);
+    const chartMinLin = rawMinLin - extraLin * 0.35;
+    const chartMaxLin = chartMinLin + elevSpanLin;
+    const chartMinM = chartMinLin / linearScale;
+    const chartMaxM = chartMaxLin / linearScale;
+
+    // Choose a single shared nice grid step for both horizontal and vertical gridlines
+    const targetSquarePx = Math.min(availW / Math.max(6, targetXTicks), plotH / 3.2);
+    const stepLin = niceStepFromRough(targetSquarePx / pxPerLin);
+
+    const yTicksDisp: number[] = [];
+    const yStart = Math.ceil(chartMinLin / stepLin) * stepLin;
+    for (let v = yStart; v <= chartMaxLin + stepLin * 1e-6 && yTicksDisp.length < 40; v += stepLin) {
+      yTicksDisp.push(Math.abs(v) < 1e-9 ? 0 : Number(v.toFixed(4)));
+    }
+
+    const xTicksDisp: number[] = [];
+    for (let v = 0; v <= totalDistLin + stepLin * 1e-6 && xTicksDisp.length < 60; v += stepLin) {
+      xTicksDisp.push(Math.abs(v) < 1e-9 ? 0 : Number(v.toFixed(4)));
+    }
+
+    const toX = (dM: number) => plotLeft + dM * linearScale * pxPerLin;
+    const toY = (eM: number) => plotTop + plotH - (eM * linearScale - chartMinLin) * pxPerLin;
+
+    return {
+      plotLeft,
+      plotTop,
+      plotW,
+      plotH,
+      chartMinM,
+      chartMaxM,
+      yTicksDisp,
+      xTicksDisp,
+      xDivisorM: 1 / linearScale,
+      xUnitLabel: yUnitLabel,
+      yUnitLabel,
+      verticalExaggeration: 1,
+      squareGridStepDisp: stepLin,
+      toX,
+      toY,
+    };
+  }
+
+  // Standard Auto Fit mode
+  const eSpan = Math.max(10, rawMaxM - rawMinM);
+  const chartMinM = rawMinM - eSpan * 0.1;
+  const chartMaxM = rawMaxM + eSpan * 0.22;
+  const plotLeft = availLeft;
+  const plotTop = availTop;
+  const plotW = availW;
+  const plotH = availH;
+
+  const pxPerMeterX = plotW / safeDistM;
+  const pxPerMeterY = plotH / Math.max(1, chartMaxM - chartMinM);
+  const verticalExaggeration = pxPerMeterY / Math.max(1e-9, pxPerMeterX);
+
+  const yTicksDisp = buildTicks(chartMinM * linearScale, chartMaxM * linearScale, targetYTicks);
+
+  const useMajorDist =
+    units === 'imperial' ? safeDistM * FT_PER_M >= 5280 : safeDistM >= 1000;
+  const xUnitLabel =
+    units === 'imperial' ? (useMajorDist ? 'mi' : 'ft') : useMajorDist ? 'km' : 'm';
+  const xDivisorM =
+    units === 'imperial'
+      ? useMajorDist
+        ? 5280 / FT_PER_M
+        : 1 / FT_PER_M
+      : useMajorDist
+        ? 1000
+        : 1;
+  const xTicksDisp = buildTicks(0, safeDistM / xDivisorM, targetXTicks);
+
+  const toX = (dM: number) => plotLeft + (dM / safeDistM) * plotW;
+  const toY = (eM: number) =>
+    plotTop + plotH - ((eM - chartMinM) / Math.max(1, chartMaxM - chartMinM)) * plotH;
+
+  return {
+    plotLeft,
+    plotTop,
+    plotW,
+    plotH,
+    chartMinM,
+    chartMaxM,
+    yTicksDisp,
+    xTicksDisp,
+    xDivisorM,
+    xUnitLabel,
+    yUnitLabel,
+    verticalExaggeration,
+    squareGridStepDisp: null,
+    toX,
+    toY,
+  };
 }
 
 function formatElev(elevM: number, units: UnitsSystem): string {
@@ -137,7 +307,8 @@ function renderProfileChartToCanvas(
   points: ProfilePoint[],
   units: UnitsSystem,
   widthPx: number,
-  heightPx: number
+  heightPx: number,
+  squareGrid1to1 = false
 ): string {
   const canvas = document.createElement('canvas');
   canvas.width = widthPx;
@@ -150,18 +321,28 @@ function renderProfileChartToCanvas(
   const padR = Math.round(36 * scale);
   const padT = Math.round(48 * scale);
   const padB = Math.round(64 * scale);
-  const plotW = widthPx - padL - padR;
-  const plotH = heightPx - padT - padB;
+  const availW = widthPx - padL - padR;
+  const availH = heightPx - padT - padB;
 
   const totalDistM = Math.max(1, samples[samples.length - 1].distanceM);
   const rawMinE = Math.min(...samples.map((s) => s.elevationM));
   const rawMaxE = Math.max(...samples.map((s) => s.elevationM));
-  const eSpan = Math.max(10, rawMaxE - rawMinE);
-  const minE = rawMinE - eSpan * 0.1;
-  const maxE = rawMaxE + eSpan * 0.22;
 
-  const toX = (d: number) => padL + (d / totalDistM) * plotW;
-  const toY = (e: number) => padT + plotH - ((e - minE) / Math.max(1, maxE - minE)) * plotH;
+  const layout = computeProfileChartLayout({
+    totalDistM,
+    rawMinM: rawMinE,
+    rawMaxM: rawMaxE,
+    units,
+    availLeft: padL,
+    availTop: padT,
+    availW,
+    availH,
+    squareGrid1to1,
+    targetYTicks: 6,
+    targetXTicks: 8,
+  });
+
+  const { plotLeft, plotTop, plotW, plotH, toX, toY } = layout;
 
   // Clean white cartographic chart background
   ctx.fillStyle = '#ffffff';
@@ -169,80 +350,67 @@ function renderProfileChartToCanvas(
 
   // Subtle plot background
   ctx.fillStyle = '#f8fafc';
-  ctx.fillRect(padL, padT, plotW, plotH);
+  ctx.fillRect(plotLeft, plotTop, plotW, plotH);
 
   // Elevation horizontal gridlines & labels
-  const dispMinE = units === 'imperial' ? minE * FT_PER_M : minE;
-  const dispMaxE = units === 'imperial' ? maxE * FT_PER_M : maxE;
-  const eTicksDisp = buildTicks(dispMinE, dispMaxE, 6);
-
   ctx.font = `${Math.round(14 * scale)}px "JetBrains Mono", ui-monospace, monospace`;
   ctx.textAlign = 'right';
   ctx.textBaseline = 'middle';
-  for (const valDisp of eTicksDisp) {
+  for (const valDisp of layout.yTicksDisp) {
     const valM = units === 'imperial' ? valDisp / FT_PER_M : valDisp;
     const y = toY(valM);
-    if (y < padT - 1 || y > padT + plotH + 1) continue;
-    ctx.strokeStyle = '#e2e8f0';
+    if (y < plotTop - 1 || y > plotTop + plotH + 1) continue;
+    ctx.strokeStyle = squareGrid1to1 ? '#cbd5e1' : '#e2e8f0';
     ctx.lineWidth = Math.max(1, 1 * scale);
     ctx.beginPath();
-    ctx.moveTo(padL, y);
-    ctx.lineTo(padL + plotW, y);
+    ctx.moveTo(plotLeft, y);
+    ctx.lineTo(plotLeft + plotW, y);
     ctx.stroke();
 
     ctx.fillStyle = '#334155';
     ctx.fillText(
       `${Number.isInteger(valDisp) ? valDisp : valDisp.toFixed(1)}`,
-      padL - 10 * scale,
+      plotLeft - 10 * scale,
       y
     );
   }
 
   // Distance vertical gridlines & labels
-  const useMajorDist =
-    units === 'imperial' ? totalDistM * FT_PER_M >= 5280 : totalDistM >= 1000;
-  const distUnitLabel =
-    units === 'imperial' ? (useMajorDist ? 'mi' : 'ft') : useMajorDist ? 'km' : 'm';
-  const distDivisor =
-    units === 'imperial'
-      ? useMajorDist
-        ? 5280 / FT_PER_M
-        : 1 / FT_PER_M
-      : useMajorDist
-        ? 1000
-        : 1;
-  const totalDistDisp = totalDistM / distDivisor;
-  const dTicksDisp = buildTicks(0, totalDistDisp, 8);
-
   ctx.textAlign = 'center';
   ctx.textBaseline = 'top';
-  for (const dDisp of dTicksDisp) {
-    const dM = dDisp * distDivisor;
+  let lastXLabelPx = -Infinity;
+  const minXLabelGapPx = 56 * scale;
+  for (const dDisp of layout.xTicksDisp) {
+    const dM = dDisp * layout.xDivisorM;
     const x = toX(dM);
-    if (x < padL - 1 || x > padL + plotW + 1) continue;
-    ctx.strokeStyle = '#e2e8f0';
+    if (x < plotLeft - 1 || x > plotLeft + plotW + 1) continue;
+    ctx.strokeStyle = squareGrid1to1 ? '#cbd5e1' : '#e2e8f0';
     ctx.lineWidth = Math.max(1, 1 * scale);
     ctx.beginPath();
-    ctx.moveTo(x, padT);
-    ctx.lineTo(x, padT + plotH);
+    ctx.moveTo(x, plotTop);
+    ctx.lineTo(x, plotTop + plotH);
     ctx.stroke();
 
-    ctx.fillStyle = '#334155';
-    const label = dDisp === 0 ? '0' : Number.isInteger(dDisp) ? String(dDisp) : dDisp.toFixed(2);
-    ctx.fillText(label, x, padT + plotH + 10 * scale);
+    if (x - lastXLabelPx >= minXLabelGapPx || dDisp === 0) {
+      ctx.fillStyle = '#334155';
+      const label =
+        dDisp === 0 ? '0' : Number.isInteger(dDisp) ? String(dDisp) : dDisp.toFixed(2);
+      ctx.fillText(label, x, plotTop + plotH + 10 * scale);
+      lastXLabelPx = x;
+    }
   }
 
   // Terrain fill gradient
-  const grad = ctx.createLinearGradient(0, padT, 0, padT + plotH);
+  const grad = ctx.createLinearGradient(0, plotTop, 0, plotTop + plotH);
   grad.addColorStop(0, 'rgba(16, 185, 129, 0.36)');
   grad.addColorStop(1, 'rgba(16, 185, 129, 0.06)');
   ctx.fillStyle = grad;
   ctx.beginPath();
-  ctx.moveTo(toX(0), padT + plotH);
+  ctx.moveTo(toX(0), plotTop + plotH);
   for (const s of samples) {
     ctx.lineTo(toX(s.distanceM), toY(s.elevationM));
   }
-  ctx.lineTo(toX(totalDistM), padT + plotH);
+  ctx.lineTo(toX(totalDistM), plotTop + plotH);
   ctx.closePath();
   ctx.fill();
 
@@ -279,7 +447,7 @@ function renderProfileChartToCanvas(
     ctx.fillText(
       tag === 'A' ? 'Start (A)' : 'End (B)',
       tag === 'A' ? x + 8 * scale : x - 8 * scale,
-      Math.max(padT + 18 * scale, y - 10 * scale)
+      Math.max(plotTop + 18 * scale, y - 10 * scale)
     );
   };
 
@@ -302,7 +470,7 @@ function renderProfileChartToCanvas(
     ctx.setLineDash([4 * scale, 4 * scale]);
     ctx.beginPath();
     ctx.moveTo(px, py);
-    ctx.lineTo(px, padT + plotH);
+    ctx.lineTo(px, plotTop + plotH);
     ctx.stroke();
     ctx.restore();
 
@@ -329,10 +497,10 @@ function renderProfileChartToCanvas(
     const boxW = textW + 14 * scale;
     const boxH = 22 * scale;
     const labelY = Math.max(
-      padT + 4 * scale,
-      Math.min(py - (26 + staggerRow * 26) * scale, padT + plotH - boxH - 12 * scale)
+      plotTop + 4 * scale,
+      Math.min(py - (26 + staggerRow * 26) * scale, plotTop + plotH - boxH - 12 * scale)
     );
-    const boxX = Math.max(padL + 2, Math.min(padL + plotW - boxW - 2, px - boxW / 2));
+    const boxX = Math.max(plotLeft + 2, Math.min(plotLeft + plotW - boxW - 2, px - boxW / 2));
 
     // Leader stem to label box
     ctx.strokeStyle = '#0284c7';
@@ -357,22 +525,36 @@ function renderProfileChartToCanvas(
   // Plot border frame
   ctx.strokeStyle = '#475569';
   ctx.lineWidth = 1.6 * scale;
-  ctx.strokeRect(padL, padT, plotW, plotH);
+  ctx.strokeRect(plotLeft, plotTop, plotW, plotH);
 
   // Axis Titles
   ctx.fillStyle = '#0f172a';
   ctx.font = `600 ${Math.round(15 * scale)}px sans-serif`;
   ctx.textAlign = 'center';
   ctx.textBaseline = 'bottom';
-  ctx.fillText(`Distance Along Profile (${distUnitLabel})`, padL + plotW / 2, heightPx - 8 * scale);
+  ctx.fillText(
+    `Distance Along Profile (${layout.xUnitLabel})`,
+    plotLeft + plotW / 2,
+    heightPx - 8 * scale
+  );
 
   ctx.save();
-  ctx.translate(22 * scale, padT + plotH / 2);
+  ctx.translate(Math.max(22 * scale, plotLeft - 70 * scale), plotTop + plotH / 2);
   ctx.rotate(-Math.PI / 2);
   ctx.textAlign = 'center';
   ctx.textBaseline = 'top';
-  ctx.fillText(`Elevation (${units === 'imperial' ? 'ft' : 'm'})`, 0, 0);
+  ctx.fillText(`Elevation (${layout.yUnitLabel})`, 0, 0);
   ctx.restore();
+
+  // Scale badge (top-left inside header strip)
+  ctx.font = `600 ${Math.round(12.5 * scale)}px "JetBrains Mono", ui-monospace, monospace`;
+  ctx.textBaseline = 'middle';
+  ctx.textAlign = 'left';
+  ctx.fillStyle = squareGrid1to1 ? '#059669' : '#475569';
+  const scaleCaption = squareGrid1to1
+    ? `1:1 True Scale · ${layout.squareGridStepDisp} ${layout.yUnitLabel} square grid`
+    : `Auto Fit · ${layout.verticalExaggeration.toFixed(1)}× Vertical Scale`;
+  ctx.fillText(scaleCaption, padL, padT * 0.48);
 
   // Compact Legend (top-right inside header strip)
   ctx.font = `500 ${Math.round(13 * scale)}px sans-serif`;
@@ -382,7 +564,7 @@ function renderProfileChartToCanvas(
     { color: '#059669', label: 'Terrain Surface', dash: false },
     { color: '#0284c7', label: 'Placed Points', dash: false, dot: true },
   ];
-  let lx = padL + plotW;
+  let lx = padL + availW;
   for (let i = items.length - 1; i >= 0; i--) {
     const it = items[i];
     const tw = ctx.measureText(it.label).width;
@@ -448,6 +630,9 @@ export const TerrainProfileModal: React.FC<TerrainProfileModalProps> = ({
   const [newlyAddedPointId, setNewlyAddedPointId] = useState<string | null>(null);
   const pointInputRefs = useRef<Record<string, HTMLInputElement | null>>({});
   const svgRef = useRef<SVGSVGElement>(null);
+
+  // Chart scale mode: Auto Fit vs 1:1 True-Scale Square Grid
+  const [squareGrid1to1, setSquareGrid1to1] = useState(false);
 
   // PDF print options
   const [showPrintPanel, setShowPrintPanel] = useState(false);
@@ -536,45 +721,35 @@ export const TerrainProfileModal: React.FC<TerrainProfileModalProps> = ({
     [points]
   );
 
-  // SVG chart geometry constants
+  // SVG chart geometry constants (use exact viewBox aspect ratio on screen so 1 SVG px X === 1 SVG px Y)
   const svgW = 760;
-  const svgH = 215;
-  const padL = 56;
+  const svgH = squareGrid1to1 ? 260 : 215;
+  const padL = 58;
   const padR = 18;
   const padT = 22;
   const padB = 34;
-  const plotW = svgW - padL - padR;
-  const plotH = svgH - padT - padB;
+  const availPlotW = svgW - padL - padR;
+  const availPlotH = svgH - padT - padB;
 
-  const eSpan = Math.max(10, stats.maxE - stats.minE);
-  const chartMinE = stats.minE - eSpan * 0.1;
-  const chartMaxE = stats.maxE + eSpan * 0.2;
+  const chartLayout = useMemo(
+    () =>
+      computeProfileChartLayout({
+        totalDistM: stats.totalDistM,
+        rawMinM: stats.minE,
+        rawMaxM: stats.maxE,
+        units,
+        availLeft: padL,
+        availTop: padT,
+        availW: availPlotW,
+        availH: availPlotH,
+        squareGrid1to1,
+        targetYTicks: 4,
+        targetXTicks: 7,
+      }),
+    [stats.totalDistM, stats.minE, stats.maxE, units, padL, padT, availPlotW, availPlotH, squareGrid1to1]
+  );
 
-  const toX = (d: number) => padL + (d / stats.totalDistM) * plotW;
-  const toY = (e: number) =>
-    padT + plotH - ((e - chartMinE) / Math.max(1, chartMaxE - chartMinE)) * plotH;
-
-  const yTicksDisp = useMemo(() => {
-    const lo = units === 'imperial' ? chartMinE * FT_PER_M : chartMinE;
-    const hi = units === 'imperial' ? chartMaxE * FT_PER_M : chartMaxE;
-    return buildTicks(lo, hi, 4);
-  }, [chartMinE, chartMaxE, units]);
-
-  const xTickSpec = useMemo(() => {
-    const useMajor =
-      units === 'imperial' ? stats.totalDistM * FT_PER_M >= 5280 : stats.totalDistM >= 1000;
-    const divisor =
-      units === 'imperial'
-        ? useMajor
-          ? 5280 / FT_PER_M
-          : 1 / FT_PER_M
-        : useMajor
-          ? 1000
-          : 1;
-    const unitLbl = units === 'imperial' ? (useMajor ? 'mi' : 'ft') : useMajor ? 'km' : 'm';
-    const ticksDisp = buildTicks(0, stats.totalDistM / divisor, 7);
-    return { divisor, unitLbl, ticksDisp };
-  }, [stats.totalDistM, units]);
+  const { plotLeft, plotTop, plotW, plotH, toX, toY } = chartLayout;
 
   const getDistanceFromMouseEvent = (e: React.MouseEvent<SVGSVGElement>): number | null => {
     const svg = svgRef.current;
@@ -582,8 +757,8 @@ export const TerrainProfileModal: React.FC<TerrainProfileModalProps> = ({
     const rect = svg.getBoundingClientRect();
     if (rect.width <= 0) return null;
     const svgX = ((e.clientX - rect.left) / rect.width) * svgW;
-    if (svgX < padL - 6 || svgX > padL + plotW + 6) return null;
-    const frac = Math.max(0, Math.min(1, (svgX - padL) / plotW));
+    if (svgX < plotLeft - 6 || svgX > plotLeft + plotW + 6) return null;
+    const frac = Math.max(0, Math.min(1, (svgX - plotLeft) / Math.max(1, plotW)));
     return frac * stats.totalDistM;
   };
 
@@ -655,25 +830,26 @@ export const TerrainProfileModal: React.FC<TerrainProfileModalProps> = ({
       margin + 14.5
     );
     pdf.text(
-      `Total Length: ${formatDist(stats.totalDistM, units)}   |   Min / Max Elev: ${formatElev(stats.minE, units)} / ${formatElev(stats.maxE, units)}   |   Gain / Loss: +${formatElevShort(stats.gainM, units)} / -${formatElevShort(stats.lossM, units)}`,
+      `Total Length: ${formatDist(stats.totalDistM, units)}   |   Min / Max Elev: ${formatElev(stats.minE, units)} / ${formatElev(stats.maxE, units)}   |   Gain / Loss: +${formatElevShort(stats.gainM, units)} / -${formatElevShort(stats.lossM, units)}   |   Grid: ${squareGrid1to1 ? '1:1 True Scale' : 'Auto Fit'}`,
       margin + 5,
       margin + 19.3
     );
 
-    // High-resolution Profile Cross-Section Chart
+    // High-resolution Profile Cross-Section Chart (exact pixel-to-mm aspect ratio for 1:1 grid accuracy)
     const chartTop = margin + headerH + 5;
     const chartH = Math.min(
-      orientation === 'landscape' ? pageH * 0.44 : pageH * 0.34,
-      Math.max(68, contentW * 0.34)
+      orientation === 'landscape' ? pageH * 0.46 : pageH * 0.36,
+      Math.max(72, contentW * (squareGrid1to1 ? 0.38 : 0.34))
     );
     const chartPxW = 1800;
-    const chartPxH = Math.max(520, Math.round((chartH / contentW) * chartPxW));
+    const chartPxH = Math.round((chartH / contentW) * chartPxW);
     const chartDataUrl = renderProfileChartToCanvas(
       samples,
       sortedPoints,
       units,
       chartPxW,
-      chartPxH
+      chartPxH,
+      squareGrid1to1
     );
 
     if (chartDataUrl) {
@@ -836,7 +1012,7 @@ export const TerrainProfileModal: React.FC<TerrainProfileModalProps> = ({
   const terrainPts = samples
     .map((s) => `${toX(s.distanceM).toFixed(1)},${toY(s.elevationM).toFixed(1)}`)
     .join(' ');
-  const areaPts = `${toX(0)},${padT + plotH} ${terrainPts} ${toX(stats.totalDistM)},${padT + plotH}`;
+  const areaPts = `${toX(0)},${plotTop + plotH} ${terrainPts} ${toX(stats.totalDistM)},${plotTop + plotH}`;
 
   return (
     <div
@@ -862,6 +1038,19 @@ export const TerrainProfileModal: React.FC<TerrainProfileModalProps> = ({
         </div>
 
         <div className="flex items-center gap-1 shrink-0">
+          <button
+            type="button"
+            onClick={() => setSquareGrid1to1((v) => !v)}
+            title="Toggle 1:1 true-scale square grid so vertical and horizontal grid intervals have equal spacing and slopes render at their true steepness"
+            className={`px-2 py-1 rounded text-[11px] font-medium flex items-center gap-1 border transition-colors ${
+              squareGrid1to1
+                ? 'bg-emerald-600 text-white border-emerald-500'
+                : 'border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 hover:bg-slate-200 dark:hover:bg-slate-800'
+            }`}
+          >
+            <Grid2x2 className="w-3.5 h-3.5" />
+            <span>1:1 Grid</span>
+          </button>
           <button
             type="button"
             onClick={() => setShowPrintPanel((v) => !v)}
@@ -997,9 +1186,22 @@ export const TerrainProfileModal: React.FC<TerrainProfileModalProps> = ({
                     Gain/Loss: +{formatElevShort(stats.gainM, units)} / -{formatElevShort(stats.lossM, units)}
                   </span>
                 </div>
-                <span className="text-emerald-600 dark:text-emerald-400 font-sans text-[11px]">
-                  Hover chart to track on map · Click chart to place &amp; name a point
-                </span>
+                <div className="flex items-center gap-2.5">
+                  <span
+                    className={`text-[10.5px] font-mono ${
+                      squareGrid1to1
+                        ? 'text-emerald-600 dark:text-emerald-400 font-semibold'
+                        : 'text-slate-500 dark:text-slate-400'
+                    }`}
+                  >
+                    {squareGrid1to1
+                      ? `1:1 Square Grid (${chartLayout.squareGridStepDisp} ${chartLayout.yUnitLabel})`
+                      : `Auto Fit (${chartLayout.verticalExaggeration.toFixed(1)}× VE)`}
+                  </span>
+                  <span className="hidden md:inline text-emerald-600 dark:text-emerald-400 font-sans text-[11px]">
+                    Click chart to place &amp; name a point
+                  </span>
+                </div>
               </>
             )}
           </div>
@@ -1008,30 +1210,37 @@ export const TerrainProfileModal: React.FC<TerrainProfileModalProps> = ({
           <div className="rounded border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-[#0d131c] overflow-hidden">
             <svg
               ref={svgRef}
+              width={svgW}
+              height={svgH}
               viewBox={`0 0 ${svgW} ${svgH}`}
+              preserveAspectRatio="xMidYMid meet"
               onMouseMove={handleChartMouseMove}
               onMouseLeave={() => onHoverPointChange(null)}
               onClick={handleChartClick}
-              className="w-full h-[205px] block cursor-crosshair"
+              className="w-full h-auto block cursor-crosshair"
             >
               {/* Horizontal elevation gridlines */}
-              {yTicksDisp.map((valDisp) => {
+              {chartLayout.yTicksDisp.map((valDisp) => {
                 const valM = units === 'imperial' ? valDisp / FT_PER_M : valDisp;
                 const y = toY(valM);
-                if (y < padT - 1 || y > padT + plotH + 1) return null;
+                if (y < plotTop - 1 || y > plotTop + plotH + 1) return null;
                 return (
                   <g key={`y-${valDisp}`}>
                     <line
-                      x1={padL}
+                      x1={plotLeft}
                       y1={y}
-                      x2={padL + plotW}
+                      x2={plotLeft + plotW}
                       y2={y}
                       stroke="currentColor"
-                      className="text-slate-200 dark:text-slate-800"
+                      className={
+                        squareGrid1to1
+                          ? 'text-slate-300/90 dark:text-slate-700/90'
+                          : 'text-slate-200 dark:text-slate-800'
+                      }
                       strokeWidth="1"
                     />
                     <text
-                      x={padL - 6}
+                      x={plotLeft - 6}
                       y={y + 3.5}
                       textAnchor="end"
                       className="fill-slate-500 dark:fill-slate-400"
@@ -1045,53 +1254,64 @@ export const TerrainProfileModal: React.FC<TerrainProfileModalProps> = ({
               })}
 
               {/* Vertical distance gridlines */}
-              {xTickSpec.ticksDisp.map((dDisp) => {
-                const x = toX(dDisp * xTickSpec.divisor);
-                if (x < padL - 1 || x > padL + plotW + 1) return null;
-                return (
-                  <g key={`x-${dDisp}`}>
-                    <line
-                      x1={x}
-                      y1={padT}
-                      x2={x}
-                      y2={padT + plotH}
-                      stroke="currentColor"
-                      className="text-slate-200 dark:text-slate-800"
-                      strokeWidth="1"
-                    />
-                    <text
-                      x={x}
-                      y={padT + plotH + 14}
-                      textAnchor="middle"
-                      className="fill-slate-500 dark:fill-slate-400"
-                      fontSize="10"
-                      fontFamily="ui-monospace, monospace"
-                    >
-                      {dDisp === 0 ? '0' : Number.isInteger(dDisp) ? dDisp : dDisp.toFixed(1)}
-                    </text>
-                  </g>
-                );
-              })}
+              {(() => {
+                let lastLabelX = -Infinity;
+                return chartLayout.xTicksDisp.map((dDisp) => {
+                  const x = toX(dDisp * chartLayout.xDivisorM);
+                  if (x < plotLeft - 1 || x > plotLeft + plotW + 1) return null;
+                  const showLabel = dDisp === 0 || x - lastLabelX >= 38;
+                  if (showLabel) lastLabelX = x;
+                  return (
+                    <g key={`x-${dDisp}`}>
+                      <line
+                        x1={x}
+                        y1={plotTop}
+                        x2={x}
+                        y2={plotTop + plotH}
+                        stroke="currentColor"
+                        className={
+                          squareGrid1to1
+                            ? 'text-slate-300/90 dark:text-slate-700/90'
+                            : 'text-slate-200 dark:text-slate-800'
+                        }
+                        strokeWidth="1"
+                      />
+                      {showLabel && (
+                        <text
+                          x={x}
+                          y={plotTop + plotH + 14}
+                          textAnchor="middle"
+                          className="fill-slate-500 dark:fill-slate-400"
+                          fontSize="10"
+                          fontFamily="ui-monospace, monospace"
+                        >
+                          {dDisp === 0 ? '0' : Number.isInteger(dDisp) ? dDisp : dDisp.toFixed(1)}
+                        </text>
+                      )}
+                    </g>
+                  );
+                });
+              })()}
 
               {/* Axis unit annotations */}
               <text
-                x={8}
-                y={padT - 8}
+                x={Math.max(8, plotLeft - 48)}
+                y={plotTop - 8}
                 className="fill-slate-500 dark:fill-slate-400"
                 fontSize="9.5"
                 fontWeight="600"
               >
-                Elev ({units === 'imperial' ? 'ft' : 'm'})
+                Elev ({chartLayout.yUnitLabel})
               </text>
               <text
-                x={padL + plotW / 2}
+                x={plotLeft + plotW / 2}
                 y={svgH - 4}
                 textAnchor="middle"
                 className="fill-slate-500 dark:fill-slate-400"
                 fontSize="9.5"
                 fontWeight="600"
               >
-                Distance Along Line ({xTickSpec.unitLbl})
+                Distance Along Line ({chartLayout.xUnitLabel})
               </text>
 
               {/* Terrain shaded area & surface stroke */}
@@ -1106,8 +1326,8 @@ export const TerrainProfileModal: React.FC<TerrainProfileModalProps> = ({
 
               {/* Plot border */}
               <rect
-                x={padL}
-                y={padT}
+                x={plotLeft}
+                y={plotTop}
                 width={plotW}
                 height={plotH}
                 fill="none"
@@ -1118,7 +1338,7 @@ export const TerrainProfileModal: React.FC<TerrainProfileModalProps> = ({
 
               {/* Start (A) & End (B) Endpoint Dots */}
               <circle cx={toX(0)} cy={toY(first.elevationM)} r="4.5" fill="#10b981" stroke="#0f172a" strokeWidth="1.5" />
-              <text x={toX(0) + 6} y={Math.max(padT + 11, toY(first.elevationM) - 6)} fontSize="10" fontWeight="700" fill="#10b981">
+              <text x={toX(0) + 6} y={Math.max(plotTop + 11, toY(first.elevationM) - 6)} fontSize="10" fontWeight="700" fill="#10b981">
                 A
               </text>
               <circle
@@ -1131,7 +1351,7 @@ export const TerrainProfileModal: React.FC<TerrainProfileModalProps> = ({
               />
               <text
                 x={toX(stats.totalDistM) - 12}
-                y={Math.max(padT + 11, toY(last.elevationM) - 6)}
+                y={Math.max(plotTop + 11, toY(last.elevationM) - 6)}
                 fontSize="10"
                 fontWeight="700"
                 fill="#f97316"
@@ -1143,14 +1363,14 @@ export const TerrainProfileModal: React.FC<TerrainProfileModalProps> = ({
               {sortedPoints.map((pt, idx) => {
                 const px = toX(pt.distanceM);
                 const py = toY(pt.elevationM);
-                const labelY = Math.max(padT + 12, py - 14 - (idx % 2) * 14);
+                const labelY = Math.max(plotTop + 12, py - 14 - (idx % 2) * 14);
                 return (
                   <g key={pt.id}>
                     <line
                       x1={px}
                       y1={py}
                       x2={px}
-                      y2={padT + plotH}
+                      y2={plotTop + plotH}
                       stroke="#38bdf8"
                       strokeWidth="1.1"
                       strokeDasharray="3 3"
@@ -1175,16 +1395,16 @@ export const TerrainProfileModal: React.FC<TerrainProfileModalProps> = ({
                 <g pointerEvents="none">
                   <line
                     x1={toX(hoveredPoint.distanceM)}
-                    y1={padT}
+                    y1={plotTop}
                     x2={toX(hoveredPoint.distanceM)}
-                    y2={padT + plotH}
+                    y2={plotTop + plotH}
                     stroke="#38bdf8"
                     strokeWidth="1.2"
                   />
                   <line
-                    x1={padL}
+                    x1={plotLeft}
                     y1={toY(hoveredPoint.elevationM)}
-                    x2={padL + plotW}
+                    x2={plotLeft + plotW}
                     y2={toY(hoveredPoint.elevationM)}
                     stroke="#38bdf8"
                     strokeWidth="0.9"

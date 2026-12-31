@@ -6,7 +6,9 @@ import {
   EyeOff,
   Globe,
   GripVertical,
+  Image as ImageIcon,
   Layers,
+  Map as MapIcon,
   Maximize2,
   Mountain,
   PanelLeftClose,
@@ -22,6 +24,7 @@ import type { BlendMode, GISLayer } from '../gis/types';
 
 export type LayerExportFormat =
   | 'geojson'
+  | 'gpkg'
   | 'kml'
   | 'kmz'
   | 'csv-wkt'
@@ -34,7 +37,9 @@ interface LayerPanelProps {
   width: number;
   layers: GISLayer[];
   activeLayerId: string | null;
-  onSelectLayer: (id: string) => void;
+  selectedLayerIds: Set<string>;
+  onSelectLayer: (id: string, modifiers?: { ctrlOrMeta?: boolean; shift?: boolean }) => void;
+  onClearLayerSelection: () => void;
   onToggleVisibility: (id: string) => void;
   onUpdateLayer: (id: string, patch: Partial<GISLayer>) => void;
   onReorderLayers: (fromIndex: number, toIndex: number) => void;
@@ -42,6 +47,7 @@ interface LayerPanelProps {
   onZoomToLayer: (id: string) => void;
   onEditLayerProperties: (id: string) => void;
   onExportLayer: (id: string, format: LayerExportFormat) => void;
+  onExportMultipleLayers: (ids: string[], format: 'kmz' | 'gpkg' | 'kml' | 'geojson' | 'csv-wkt' | 'dialog') => void;
   onOpenAttributeTable: (id: string) => void;
   onOpenOnlineCatalog: () => void;
   onImportFile: () => void;
@@ -61,7 +67,9 @@ export const LayerPanel: React.FC<LayerPanelProps> = ({
   width,
   layers,
   activeLayerId,
+  selectedLayerIds,
   onSelectLayer,
+  onClearLayerSelection,
   onToggleVisibility,
   onUpdateLayer,
   onReorderLayers,
@@ -69,6 +77,7 @@ export const LayerPanel: React.FC<LayerPanelProps> = ({
   onZoomToLayer,
   onEditLayerProperties,
   onExportLayer,
+  onExportMultipleLayers,
   onOpenAttributeTable,
   onOpenOnlineCatalog,
   onImportFile,
@@ -92,6 +101,17 @@ export const LayerPanel: React.FC<LayerPanelProps> = ({
 
   const activeLayer = layers.find((l) => l.id === activeLayerId) ?? null;
   const contextLayer = contextMenu ? layers.find((l) => l.id === contextMenu.layerId) ?? null : null;
+  const selectedLayers = layers.filter((l) => selectedLayerIds.has(l.id));
+  const selectedVectorLayers = selectedLayers.filter(
+    (l) => l.kind === 'vector' && (l.features?.length ?? 0) > 0
+  );
+  const selectedVectorFeatureCount = selectedVectorLayers.reduce(
+    (sum, l) => sum + (l.features?.length ?? 0),
+    0
+  );
+  const isContextInMultiSelection = Boolean(
+    contextLayer && selectedLayerIds.size > 1 && selectedLayerIds.has(contextLayer.id)
+  );
 
   // Focus & select inline rename input
   useEffect(() => {
@@ -143,13 +163,17 @@ export const LayerPanel: React.FC<LayerPanelProps> = ({
   const handleOpenContextMenu = (e: React.MouseEvent, layer: GISLayer) => {
     e.preventDefault();
     e.stopPropagation();
-    onSelectLayer(layer.id);
+    // Preserve multi-layer selection when right-clicking one of the highlighted layers
+    if (!selectedLayerIds.has(layer.id)) {
+      onSelectLayer(layer.id);
+    }
 
-    const menuWidth = 220;
-    const menuMaxHeight = 320;
+    const menuWidth = 248;
+    const menuMaxHeight = 380;
     const x = Math.min(e.clientX, Math.max(8, window.innerWidth - menuWidth - 8));
     const y = Math.min(e.clientY, Math.max(8, window.innerHeight - menuMaxHeight - 8));
-    setContextMenu({ layerId: layer.id, x, y, exportExpanded: false });
+    const inMulti = selectedLayerIds.size > 1 && selectedLayerIds.has(layer.id);
+    setContextMenu({ layerId: layer.id, x, y, exportExpanded: inMulti });
   };
 
   const filtered = layers
@@ -165,6 +189,12 @@ export const LayerPanel: React.FC<LayerPanelProps> = ({
   const renderLayerIcon = (layer: GISLayer) => {
     if (layer.kind === 'xyz' || layer.kind === 'wms' || layer.kind === 'wmts') {
       return <Globe className="w-3.5 h-3.5 text-sky-500 shrink-0" />;
+    }
+    if (layer.mbtiles) {
+      return <MapIcon className="w-3.5 h-3.5 text-emerald-500 shrink-0" />;
+    }
+    if (layer.georeferencedImage) {
+      return <ImageIcon className="w-3.5 h-3.5 text-cyan-500 shrink-0" />;
     }
     if (layer.kind === 'raster') {
       return <Mountain className="w-3.5 h-3.5 text-amber-500 shrink-0" />;
@@ -204,6 +234,11 @@ export const LayerPanel: React.FC<LayerPanelProps> = ({
           <h2 className="text-xs font-semibold text-slate-800 dark:text-slate-100 truncate">
             Layers ({layers.length})
           </h2>
+          {selectedLayerIds.size > 1 && (
+            <span className="px-1.5 py-0.5 rounded bg-emerald-600/15 text-emerald-700 dark:text-emerald-300 border border-emerald-500/40 text-[10px] font-mono tabular-nums shrink-0">
+              {selectedLayerIds.size} sel
+            </span>
+          )}
         </div>
         <div className="flex items-center gap-1 shrink-0">
           <button
@@ -290,6 +325,7 @@ export const LayerPanel: React.FC<LayerPanelProps> = ({
         ) : (
           filtered.map(({ layer, index }) => {
             const isActive = layer.id === activeLayerId;
+            const isSelected = selectedLayerIds.has(layer.id);
             const isOver = dragOverIdx === index && dragIdx !== index;
             const isRenaming = renamingLayerId === layer.id;
 
@@ -315,18 +351,27 @@ export const LayerPanel: React.FC<LayerPanelProps> = ({
                   setDragIdx(null);
                   setDragOverIdx(null);
                 }}
-                onClick={() => onSelectLayer(layer.id)}
+                onClick={(e) =>
+                  onSelectLayer(layer.id, {
+                    ctrlOrMeta: e.ctrlKey || e.metaKey,
+                    shift: e.shiftKey,
+                  })
+                }
                 onDoubleClick={() => {
                   if (!isRenaming) onZoomToLayer(layer.id);
                 }}
                 onContextMenu={(e) => handleOpenContextMenu(e, layer)}
-                title="Right-click for Rename, Zoom To, Properties, Export, or Delete"
-                className={`group px-2 py-2 cursor-pointer transition-colors ${
+                title="Click to select · Ctrl+Click to multi-select layers · Right-click for Export, Rename, or Properties"
+                className={`group px-2 py-2 cursor-pointer transition-colors border-l-2 ${
                   isOver ? 'border-t-2 border-t-emerald-500' : ''
                 } ${
-                  isActive
-                    ? 'bg-emerald-50 dark:bg-emerald-950/35'
-                    : 'hover:bg-slate-50 dark:hover:bg-slate-800/40'
+                  isSelected
+                    ? isActive
+                      ? 'border-l-emerald-500 bg-emerald-100/85 dark:bg-emerald-950/55'
+                      : 'border-l-emerald-400 bg-emerald-50/90 dark:bg-emerald-950/35'
+                    : isActive
+                      ? 'border-l-emerald-500 bg-emerald-50 dark:bg-emerald-950/35'
+                      : 'border-l-transparent hover:bg-slate-50 dark:hover:bg-slate-800/40'
                 }`}
               >
                 <div className="flex items-center gap-1.5">
@@ -413,12 +458,111 @@ export const LayerPanel: React.FC<LayerPanelProps> = ({
                       </span>
                     </>
                   )}
+                  {layer.mbtiles && (
+                    <>
+                      <span aria-hidden="true">·</span>
+                      <span>
+                        z{layer.mbtiles.minZoom}–{layer.mbtiles.maxZoom} ({layer.mbtiles.tileCount.toLocaleString()} tiles)
+                      </span>
+                    </>
+                  )}
+                  {layer.georeferencedImage && (
+                    <>
+                      <span aria-hidden="true">·</span>
+                      <span>
+                        {layer.georeferencedImage.width}×{layer.georeferencedImage.height}px
+                      </span>
+                    </>
+                  )}
                 </div>
               </div>
             );
           })
         )}
       </div>
+
+      {/* Multi-Layer Combined Export Bar (shown when 2+ layers are Ctrl/Shift-selected) */}
+      {selectedLayerIds.size > 1 && (
+        <div className="p-2.5 border-t border-emerald-500/40 bg-emerald-50/90 dark:bg-emerald-950/35 space-y-2">
+          <div className="flex items-center justify-between gap-2 text-[11px]">
+            <span className="font-semibold text-emerald-900 dark:text-emerald-200 truncate">
+              {selectedLayerIds.size} layers selected
+            </span>
+            <button
+              type="button"
+              onClick={onClearLayerSelection}
+              className="text-[10.5px] text-slate-600 dark:text-slate-300 hover:underline shrink-0"
+            >
+              Clear
+            </button>
+          </div>
+          {selectedVectorLayers.length > 0 ? (
+            <>
+              <div className="text-[10.5px] font-mono text-emerald-800 dark:text-emerald-300/90">
+                {selectedVectorLayers.length} vector{' '}
+                {selectedVectorLayers.length === 1 ? 'layer' : 'layers'} ·{' '}
+                {selectedVectorFeatureCount.toLocaleString()} feat (merged attributes)
+              </div>
+              <div className="grid grid-cols-2 gap-1">
+                <button
+                  type="button"
+                  onClick={() =>
+                    onExportMultipleLayers(
+                      selectedVectorLayers.map((l) => l.id),
+                      'kmz'
+                    )
+                  }
+                  className="px-2 py-1 text-[11px] font-semibold rounded bg-emerald-600 hover:bg-emerald-500 text-white flex items-center justify-center gap-1 transition-colors"
+                >
+                  <Download className="w-3 h-3" />
+                  <span>KMZ</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    onExportMultipleLayers(
+                      selectedVectorLayers.map((l) => l.id),
+                      'gpkg'
+                    )
+                  }
+                  className="px-2 py-1 text-[11px] font-semibold rounded bg-emerald-600 hover:bg-emerald-500 text-white flex items-center justify-center gap-1 transition-colors"
+                >
+                  <Download className="w-3 h-3" />
+                  <span>GeoPackage</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    onExportMultipleLayers(
+                      selectedVectorLayers.map((l) => l.id),
+                      'geojson'
+                    )
+                  }
+                  className="px-2 py-1 text-[11px] font-medium rounded border border-emerald-500/40 bg-white dark:bg-slate-900 hover:bg-emerald-500/10 text-slate-800 dark:text-slate-100 transition-colors"
+                >
+                  GeoJSON
+                </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    onExportMultipleLayers(
+                      selectedVectorLayers.map((l) => l.id),
+                      'csv-wkt'
+                    )
+                  }
+                  className="px-2 py-1 text-[11px] font-medium rounded border border-emerald-500/40 bg-white dark:bg-slate-900 hover:bg-emerald-500/10 text-slate-800 dark:text-slate-100 transition-colors"
+                >
+                  CSV / WKT
+                </button>
+              </div>
+            </>
+          ) : (
+            <div className="text-[10.5px] text-slate-600 dark:text-slate-400">
+              Select vector layers (Points, Lines, Polygons) to export them combined into one KMZ or GeoPackage.
+            </div>
+          )}
+        </div>
+      )}
 
       {/* Active Layer Quick Opacity & Blend Controls */}
       {activeLayer && (
@@ -475,65 +619,75 @@ export const LayerPanel: React.FC<LayerPanelProps> = ({
         <div
           ref={menuRef}
           style={{ left: contextMenu.x, top: contextMenu.y }}
-          className="fixed z-50 w-56 rounded-md bg-white dark:bg-[#161e2b] border border-slate-300 dark:border-slate-700 shadow-2xl py-1 text-xs text-slate-800 dark:text-slate-100"
+          className="fixed z-50 w-60 rounded-md bg-white dark:bg-[#161e2b] border border-slate-300 dark:border-slate-700 shadow-2xl py-1 text-xs text-slate-800 dark:text-slate-100"
           onContextMenu={(e) => e.preventDefault()}
         >
           <div className="px-3 py-1.5 border-b border-slate-200 dark:border-slate-800">
-            <div className="font-semibold truncate text-[11.5px]">{contextLayer.name}</div>
+            <div className="font-semibold truncate text-[11.5px]">
+              {isContextInMultiSelection
+                ? `${selectedLayerIds.size} Selected Layers`
+                : contextLayer.name}
+            </div>
             <div className="text-[10px] font-mono text-slate-500 dark:text-slate-400 truncate">
-              {contextLayer.format} · {contextLayer.crs}
+              {isContextInMultiSelection
+                ? `${selectedVectorLayers.length} vector (${selectedVectorFeatureCount} feat)`
+                : `${contextLayer.format} · ${contextLayer.crs}`}
             </div>
           </div>
 
-          <button
-            type="button"
-            onClick={() => {
-              onZoomToLayer(contextLayer.id);
-              setContextMenu(null);
-            }}
-            className="w-full px-3 py-1.5 flex items-center gap-2 text-left hover:bg-emerald-600 hover:text-white transition-colors"
-          >
-            <Maximize2 className="w-3.5 h-3.5 shrink-0" />
-            <span>Zoom to Layer</span>
-          </button>
+          {!isContextInMultiSelection && (
+            <>
+              <button
+                type="button"
+                onClick={() => {
+                  onZoomToLayer(contextLayer.id);
+                  setContextMenu(null);
+                }}
+                className="w-full px-3 py-1.5 flex items-center gap-2 text-left hover:bg-emerald-600 hover:text-white transition-colors"
+              >
+                <Maximize2 className="w-3.5 h-3.5 shrink-0" />
+                <span>Zoom to Layer</span>
+              </button>
 
-          <button
-            type="button"
-            onClick={() => startRename(contextLayer)}
-            className="w-full px-3 py-1.5 flex items-center gap-2 text-left hover:bg-emerald-600 hover:text-white transition-colors"
-          >
-            <Pencil className="w-3.5 h-3.5 shrink-0" />
-            <span>Rename Layer</span>
-          </button>
+              <button
+                type="button"
+                onClick={() => startRename(contextLayer)}
+                className="w-full px-3 py-1.5 flex items-center gap-2 text-left hover:bg-emerald-600 hover:text-white transition-colors"
+              >
+                <Pencil className="w-3.5 h-3.5 shrink-0" />
+                <span>Rename Layer</span>
+              </button>
 
-          <button
-            type="button"
-            onClick={() => {
-              onEditLayerProperties(contextLayer.id);
-              setContextMenu(null);
-            }}
-            className="w-full px-3 py-1.5 flex items-center gap-2 text-left hover:bg-emerald-600 hover:text-white transition-colors"
-          >
-            <Sliders className="w-3.5 h-3.5 shrink-0" />
-            <span>Edit Properties...</span>
-          </button>
+              <button
+                type="button"
+                onClick={() => {
+                  onEditLayerProperties(contextLayer.id);
+                  setContextMenu(null);
+                }}
+                className="w-full px-3 py-1.5 flex items-center gap-2 text-left hover:bg-emerald-600 hover:text-white transition-colors"
+              >
+                <Sliders className="w-3.5 h-3.5 shrink-0" />
+                <span>Edit Properties...</span>
+              </button>
 
-          {contextLayer.kind === 'vector' && (
-            <button
-              type="button"
-              onClick={() => {
-                onOpenAttributeTable(contextLayer.id);
-                setContextMenu(null);
-              }}
-              className="w-full px-3 py-1.5 flex items-center gap-2 text-left hover:bg-emerald-600 hover:text-white transition-colors"
-            >
-              <Table2 className="w-3.5 h-3.5 shrink-0" />
-              <span>Open Attribute Table</span>
-            </button>
+              {contextLayer.kind === 'vector' && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    onOpenAttributeTable(contextLayer.id);
+                    setContextMenu(null);
+                  }}
+                  className="w-full px-3 py-1.5 flex items-center gap-2 text-left hover:bg-emerald-600 hover:text-white transition-colors"
+                >
+                  <Table2 className="w-3.5 h-3.5 shrink-0" />
+                  <span>Open Attribute Table</span>
+                </button>
+              )}
+            </>
           )}
 
-          {/* Export Layer (expandable format choices) */}
-          <div className="border-t border-slate-200 dark:border-slate-800 mt-1 pt-1">
+          {/* Export Layer / Combined Selected Layers */}
+          <div className={`${isContextInMultiSelection ? '' : 'border-t border-slate-200 dark:border-slate-800 mt-1 pt-1'}`}>
             <button
               type="button"
               onClick={() =>
@@ -543,7 +697,11 @@ export const LayerPanel: React.FC<LayerPanelProps> = ({
             >
               <span className="flex items-center gap-2">
                 <Download className="w-3.5 h-3.5 shrink-0 text-emerald-600 dark:text-emerald-400" />
-                <span>Export Layer</span>
+                <span>
+                  {isContextInMultiSelection
+                    ? `Export ${selectedVectorLayers.length} Combined`
+                    : 'Export Layer'}
+                </span>
               </span>
               <ChevronRight
                 className={`w-3.5 h-3.5 text-slate-400 transition-transform ${
@@ -554,8 +712,115 @@ export const LayerPanel: React.FC<LayerPanelProps> = ({
 
             {contextMenu.exportExpanded && (
               <div className="pl-5 pr-1 py-0.5 space-y-0.5 bg-slate-50 dark:bg-slate-900/60">
-                {contextLayer.kind === 'vector' ? (
+                {isContextInMultiSelection ? (
+                  selectedVectorLayers.length > 0 ? (
+                    <>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          onExportMultipleLayers(
+                            selectedVectorLayers.map((l) => l.id),
+                            'kmz'
+                          );
+                          setContextMenu(null);
+                        }}
+                        className="w-full px-2.5 py-1 text-left rounded text-[11px] hover:bg-emerald-600 hover:text-white"
+                      >
+                        Combined KMZ (.kmz)
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          onExportMultipleLayers(
+                            selectedVectorLayers.map((l) => l.id),
+                            'gpkg'
+                          );
+                          setContextMenu(null);
+                        }}
+                        className="w-full px-2.5 py-1 text-left rounded text-[11px] hover:bg-emerald-600 hover:text-white"
+                      >
+                        Combined GeoPackage (.gpkg)
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          onExportMultipleLayers(
+                            selectedVectorLayers.map((l) => l.id),
+                            'kml'
+                          );
+                          setContextMenu(null);
+                        }}
+                        className="w-full px-2.5 py-1 text-left rounded text-[11px] hover:bg-emerald-600 hover:text-white"
+                      >
+                        Combined KML (.kml)
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          onExportMultipleLayers(
+                            selectedVectorLayers.map((l) => l.id),
+                            'geojson'
+                          );
+                          setContextMenu(null);
+                        }}
+                        className="w-full px-2.5 py-1 text-left rounded text-[11px] hover:bg-emerald-600 hover:text-white"
+                      >
+                        Combined GeoJSON (.geojson)
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          onExportMultipleLayers(
+                            selectedVectorLayers.map((l) => l.id),
+                            'csv-wkt'
+                          );
+                          setContextMenu(null);
+                        }}
+                        className="w-full px-2.5 py-1 text-left rounded text-[11px] hover:bg-emerald-600 hover:text-white"
+                      >
+                        Combined CSV with WKT (.csv)
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          onExportMultipleLayers(
+                            selectedVectorLayers.map((l) => l.id),
+                            'dialog'
+                          );
+                          setContextMenu(null);
+                        }}
+                        className="w-full px-2.5 py-1 text-left rounded text-[11px] hover:bg-emerald-600 hover:text-white"
+                      >
+                        Export Options Dialog...
+                      </button>
+                    </>
+                  ) : (
+                    <div className="px-2.5 py-1.5 text-[10.5px] text-slate-400">
+                      No vector layers in current selection
+                    </div>
+                  )
+                ) : contextLayer.kind === 'vector' ? (
                   <>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        onExportLayer(contextLayer.id, 'kmz');
+                        setContextMenu(null);
+                      }}
+                      className="w-full px-2.5 py-1 text-left rounded text-[11px] hover:bg-emerald-600 hover:text-white"
+                    >
+                      Compressed KMZ (.kmz)
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        onExportLayer(contextLayer.id, 'gpkg');
+                        setContextMenu(null);
+                      }}
+                      className="w-full px-2.5 py-1 text-left rounded text-[11px] hover:bg-emerald-600 hover:text-white"
+                    >
+                      OGC GeoPackage (.gpkg)
+                    </button>
                     <button
                       type="button"
                       onClick={() => {
@@ -575,16 +840,6 @@ export const LayerPanel: React.FC<LayerPanelProps> = ({
                       className="w-full px-2.5 py-1 text-left rounded text-[11px] hover:bg-emerald-600 hover:text-white"
                     >
                       Google Earth KML (.kml)
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        onExportLayer(contextLayer.id, 'kmz');
-                        setContextMenu(null);
-                      }}
-                      className="w-full px-2.5 py-1 text-left rounded text-[11px] hover:bg-emerald-600 hover:text-white"
-                    >
-                      Compressed KMZ (.kmz)
                     </button>
                     <button
                       type="button"

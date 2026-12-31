@@ -13,12 +13,17 @@ import type {
 import {
   buildWebProjectManifest,
   exportASCIIGridText,
-  exportKMZBlob,
   generateWorldFileText,
   layerToGeoJSON,
   SUPPORTED_FORMATS,
   triggerBrowserDownload,
 } from '../gis/formats';
+import {
+  exportLayersToGeoPackageBlob,
+  exportMergedLayersToGeoJSON,
+  exportMergedLayersToKMZBlob,
+  mergeVectorLayersForExport,
+} from '../gis/geopackage';
 import {
   estimateMBTilesPyramid,
   exportSingleMBTilesBlob,
@@ -37,6 +42,7 @@ const MAX_DEM_DIM = 512;
 
 export type ExportFormatId =
   | 'kmz'
+  | 'gpkg'
   | 'mbtiles'
   | 'geotiff'
   | 'jpg-jgw'
@@ -48,6 +54,7 @@ type ResolutionMode = 'pixel-size' | 'dimensions';
 interface ExportDialogModalProps {
   projectName: string;
   layers: GISLayer[];
+  selectedLayerIds?: Set<string>;
   selectedFeatureIds: Set<string>;
   center: LonLat;
   zoom: number;
@@ -82,6 +89,7 @@ function formatInputStep(v: number): string {
 export const ExportDialogModal: React.FC<ExportDialogModalProps> = ({
   projectName,
   layers,
+  selectedLayerIds,
   selectedFeatureIds,
   center,
   zoom,
@@ -105,6 +113,37 @@ export const ExportDialogModal: React.FC<ExportDialogModalProps> = ({
   const [transparentOutsideCrop, setTransparentOutsideCrop] = useState<boolean>(true);
   const [status, setStatus] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+
+  const allVectorLayers = useMemo(
+    () => layers.filter((l) => l.kind === 'vector' && (l.features?.length ?? 0) > 0),
+    [layers]
+  );
+
+  const panelSelectedVectorIds = useMemo(() => {
+    if (!selectedLayerIds) return [];
+    return allVectorLayers.filter((l) => selectedLayerIds.has(l.id)).map((l) => l.id);
+  }, [allVectorLayers, selectedLayerIds]);
+
+  const [selectedVectorExportIds, setSelectedVectorExportIds] = useState<Set<string>>(() => {
+    if (panelSelectedVectorIds.length >= 2) {
+      return new Set(panelSelectedVectorIds);
+    }
+    const visibleIds = allVectorLayers.filter((l) => l.visible).map((l) => l.id);
+    if (visibleIds.length > 0) return new Set(visibleIds);
+    return new Set(allVectorLayers.map((l) => l.id));
+  });
+
+  const chosenVectorLayers = useMemo(
+    () => allVectorLayers.filter((l) => selectedVectorExportIds.has(l.id)),
+    [allVectorLayers, selectedVectorExportIds]
+  );
+
+  const mergedVectorPreview = useMemo(
+    () => mergeVectorLayersForExport(chosenVectorLayers),
+    [chosenVectorLayers]
+  );
+
+  const isVectorExportFormat = format === 'kmz' || format === 'gpkg' || format === 'geojson';
 
   // Polygon crop boundary options (selected polygons, polygon layers, individual features)
   const cropMaskOptions = useMemo<CropPolygonMask[]>(
@@ -448,30 +487,38 @@ export const ExportDialogModal: React.FC<ExportDialogModalProps> = ({
     try {
       const canvas = canvasExportRef.current;
       if (format === 'geojson') {
-        const combined = {
-          type: 'FeatureCollection',
-          name: projectName,
-          crs: { type: 'name', properties: { name: crs } },
-          features: layers
-            .filter((l) => l.kind === 'vector' && l.visible)
-            .flatMap((l) =>
-              (l.features ?? []).map((f) => ({
-                type: 'Feature',
-                id: f.id,
-                geometry: f.geometry,
-                properties: { ...f.properties, _layer: l.name },
-              }))
-            ),
-        };
+        if (chosenVectorLayers.length === 0) {
+          setStatus('Select at least one vector layer with features to export.');
+          return;
+        }
+        const res = exportMergedLayersToGeoJSON(chosenVectorLayers, projectName, crs);
         triggerBrowserDownload(
-          new Blob([JSON.stringify(combined, null, 2)], { type: 'application/geo+json' }),
+          new Blob([JSON.stringify(res.geojson, null, 2)], { type: 'application/geo+json' }),
           `${safeSlug}.geojson`
         );
-        setStatus(`Exported ${combined.features.length} vector features to ${safeSlug}.geojson`);
+        setStatus(
+          `Exported ${res.featureCount} features from ${res.layerCount} ${res.layerCount === 1 ? 'layer' : 'layers'} (${res.geometryTypes.join(' + ')}, ${res.fieldCount} merged fields) to ${safeSlug}.geojson`
+        );
       } else if (format === 'kmz') {
-        const blob = await exportKMZBlob(layers.filter((l) => l.visible), projectName);
-        triggerBrowserDownload(blob, `${safeSlug}.kmz`);
-        setStatus(`Packaged compressed Google Earth archive ${safeSlug}.kmz`);
+        if (chosenVectorLayers.length === 0) {
+          setStatus('Select at least one vector layer with features to export.');
+          return;
+        }
+        const res = await exportMergedLayersToKMZBlob(chosenVectorLayers, projectName);
+        triggerBrowserDownload(res.blob, `${safeSlug}.kmz`);
+        setStatus(
+          `Exported combined KMZ ${safeSlug}.kmz (${res.featureCount} features · ${res.layerCount} ${res.layerCount === 1 ? 'layer' : 'layers'} · ${res.geometryTypes.join(' + ')} · ${res.fieldCount} merged fields)`
+        );
+      } else if (format === 'gpkg') {
+        if (chosenVectorLayers.length === 0) {
+          setStatus('Select at least one vector layer with features to export.');
+          return;
+        }
+        const res = await exportLayersToGeoPackageBlob(chosenVectorLayers, projectName);
+        triggerBrowserDownload(res.blob, `${safeSlug}.gpkg`);
+        setStatus(
+          `Exported OGC GeoPackage ${safeSlug}.gpkg (${res.featureCount} features · ${res.layerCount} ${res.layerCount === 1 ? 'layer' : 'layers'} · ${res.geometryTypes.join(' + ')} · ${res.fieldCount} merged columns)`
+        );
       } else if (format === 'jpg-jgw' || format === 'geotiff') {
         const { outW, outH, effPxX, effPxY, effMetersX, effMetersY } = resolutionPlan;
         const usePngAlpha = Boolean(effectiveCropMask && transparentOutsideCrop);
@@ -656,9 +703,10 @@ export const ExportDialogModal: React.FC<ExportDialogModalProps> = ({
                 [
                   { id: 'jpg-jgw', title: 'JPG + JGW World File', sub: 'Georeferenced raster + .prj' },
                   { id: 'geotiff', title: 'GeoTIFF / COG Bundle', sub: 'GDAL-ready georef metadata' },
-                  { id: 'kmz', title: 'Google Earth KMZ', sub: 'Compressed KML 2.2 vectors' },
+                  { id: 'kmz', title: 'Google Earth KMZ (.kmz)', sub: 'Combined layers & merged schema' },
+                  { id: 'gpkg', title: 'OGC GeoPackage (.gpkg)', sub: 'Mixed geometries + merged SQLite' },
                   { id: 'mbtiles', title: 'MBTiles (.mbtiles)', sub: 'Single SQLite 3 tile archive' },
-                  { id: 'geojson', title: 'GeoJSON (RFC 7946)', sub: 'All visible vector layers' },
+                  { id: 'geojson', title: 'GeoJSON (RFC 7946)', sub: 'Combined vector layers' },
                   { id: 'ascii-dem', title: 'ESRI ASCII DEM (.asc)', sub: '3DEP elevation grid' },
                   { id: 'pdf', title: 'Quick Map PDF', sub: 'Direct viewport PDF sheet' },
                 ] as const
@@ -678,6 +726,108 @@ export const ExportDialogModal: React.FC<ExportDialogModalProps> = ({
                 </button>
               ))}
             </div>
+
+            {isVectorExportFormat && (
+              <div className="p-3 rounded bg-slate-50 dark:bg-slate-900/90 border border-slate-200 dark:border-slate-800 space-y-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <div className="text-xs font-semibold text-slate-800 dark:text-slate-100">
+                      Vector Layers to Combine into One File
+                    </div>
+                    <div className="text-[10.5px] text-slate-500 dark:text-slate-400">
+                      Mixes Points, Lines &amp; Polygons and automatically merges differing Key-Value attribute tables.
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-1 text-[10.5px]">
+                    {panelSelectedVectorIds.length > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => setSelectedVectorExportIds(new Set(panelSelectedVectorIds))}
+                        className="px-2 py-0.5 rounded border border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-500/20"
+                      >
+                        Panel Selection ({panelSelectedVectorIds.length})
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setSelectedVectorExportIds(
+                          new Set(allVectorLayers.filter((l) => l.visible).map((l) => l.id))
+                        )
+                      }
+                      className="px-2 py-0.5 rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-200"
+                    >
+                      Visible
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setSelectedVectorExportIds(new Set(allVectorLayers.map((l) => l.id)))
+                      }
+                      className="px-2 py-0.5 rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-200"
+                    >
+                      All ({allVectorLayers.length})
+                    </button>
+                  </div>
+                </div>
+
+                {allVectorLayers.length === 0 ? (
+                  <div className="text-[11px] text-slate-500 dark:text-slate-400 py-2">
+                    No vector layers loaded in this project yet.
+                  </div>
+                ) : (
+                  <div className="max-h-36 overflow-y-auto divide-y divide-slate-200/70 dark:divide-slate-800 rounded border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-950">
+                    {allVectorLayers.map((l) => {
+                      const checked = selectedVectorExportIds.has(l.id);
+                      const swatch = l.symbology?.strokeColor ?? '#10b981';
+                      return (
+                        <label
+                          key={l.id}
+                          className="flex items-center justify-between gap-2 px-2.5 py-1.5 text-[11px] cursor-pointer hover:bg-slate-50 dark:hover:bg-slate-900"
+                        >
+                          <span className="flex items-center gap-2 min-w-0">
+                            <input
+                              type="checkbox"
+                              checked={checked}
+                              onChange={(e) => {
+                                setSelectedVectorExportIds((prev) => {
+                                  const next = new Set(prev);
+                                  if (e.target.checked) next.add(l.id);
+                                  else next.delete(l.id);
+                                  return next;
+                                });
+                              }}
+                              className="accent-emerald-600 shrink-0"
+                            />
+                            <span
+                              className="w-2.5 h-2.5 rounded-xs shrink-0"
+                              style={{ backgroundColor: swatch }}
+                            />
+                            <span className="truncate font-medium text-slate-800 dark:text-slate-100">
+                              {l.name}
+                            </span>
+                          </span>
+                          <span className="font-mono text-[10.5px] text-slate-500 dark:text-slate-400 shrink-0">
+                            {l.geometryType ?? 'Mixed'} · {l.features?.length ?? 0} feat
+                          </span>
+                        </label>
+                      );
+                    })}
+                  </div>
+                )}
+
+                {chosenVectorLayers.length > 0 && (
+                  <div className="text-[10.5px] font-mono text-emerald-700 dark:text-emerald-300">
+                    Output summary: {chosenVectorLayers.length}{' '}
+                    {chosenVectorLayers.length === 1 ? 'layer' : 'layers'} ·{' '}
+                    {mergedVectorPreview.features.length.toLocaleString()} features ·{' '}
+                    {mergedVectorPreview.geometryTypes.join(' + ')} ·{' '}
+                    {mergedVectorPreview.columns.length} merged attribute{' '}
+                    {mergedVectorPreview.columns.length === 1 ? 'column' : 'columns'}
+                  </div>
+                )}
+              </div>
+            )}
 
             {isCropCapableFormat && (
               <div className="p-3 rounded bg-slate-50 dark:bg-slate-900/90 border border-slate-200 dark:border-slate-800 space-y-2">

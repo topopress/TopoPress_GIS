@@ -1,25 +1,54 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { Check, Copy, GripHorizontal, Info, Search, Table2, X } from 'lucide-react';
+import { Check, Copy, GripHorizontal, Info, Plus, Search, Table2, Trash2, X } from 'lucide-react';
 import type { GeoFeature, GISLayer, LonLat, UnitsSystem } from '../gis/types';
 import { formatCoordinate } from '../gis/crs';
 import { polygonAreaSqM, polylineLengthM } from '../gis/geoprocessing';
+
+/** Parse user-entered attribute string into number if strictly numeric, otherwise keep string */
+export function parseAttributeInputValue(raw: string): string | number {
+  const trimmed = raw.trim();
+  if (trimmed === '') return '';
+  if (/^-?(?:\d+\.?\d*|\.\d+)$/.test(trimmed)) {
+    const n = Number(trimmed);
+    if (Number.isFinite(n)) return n;
+  }
+  return raw;
+}
 
 export interface AttributeKeyValueTableProps {
   properties: Record<string, string | number | boolean | null>;
   maxHeightClass?: string;
   compact?: boolean;
+  onUpdateProperty?: (key: string, value: string | number) => void;
+  onAddProperty?: (key: string, value: string | number) => void;
+  onDeleteProperty?: (key: string) => void;
 }
 
 /**
  * Clean 2-column Key / Value attribute table used in both the Inspector tab
- * and the floating Identify popup window.
+ * and the floating Identify popup window. Supports inline editing, adding new
+ * Key-Value pairs, and removing keys when callbacks are provided.
  */
 export const AttributeKeyValueTable: React.FC<AttributeKeyValueTableProps> = ({
   properties,
   maxHeightClass = 'max-h-[380px]',
   compact = false,
+  onUpdateProperty,
+  onAddProperty,
+  onDeleteProperty,
 }) => {
   const [filterText, setFilterText] = useState('');
+  const [newKey, setNewKey] = useState('');
+  const [newVal, setNewVal] = useState('');
+  const [draftValues, setDraftValues] = useState<Record<string, string>>({});
+  const keyInputRef = useRef<HTMLInputElement>(null);
+
+  const isEditable = Boolean(onUpdateProperty || onAddProperty || onDeleteProperty);
+
+  // Reset local draft text when properties object identity changes externally
+  useEffect(() => {
+    setDraftValues({});
+  }, [properties]);
 
   const rows = useMemo(() => {
     const entries = Object.entries(properties);
@@ -31,6 +60,16 @@ export const AttributeKeyValueTable: React.FC<AttributeKeyValueTableProps> = ({
   }, [properties, filterText]);
 
   const totalCount = Object.keys(properties).length;
+
+  const handleSubmitNewPair = (e?: React.FormEvent) => {
+    e?.preventDefault();
+    const cleanedKey = newKey.trim();
+    if (!cleanedKey || !onAddProperty) return;
+    onAddProperty(cleanedKey, parseAttributeInputValue(newVal));
+    setNewKey('');
+    setNewVal('');
+    keyInputRef.current?.focus();
+  };
 
   return (
     <div className="space-y-1.5">
@@ -64,50 +103,107 @@ export const AttributeKeyValueTable: React.FC<AttributeKeyValueTableProps> = ({
           <thead className="sticky top-0 z-10 bg-slate-100 dark:bg-slate-800/95 text-[10.5px] uppercase tracking-wider text-slate-600 dark:text-slate-300 border-b border-slate-300 dark:border-slate-700">
             <tr>
               <th
-                className={`${compact ? 'w-[42%] px-2 py-1.5' : 'w-[38%] px-2.5 py-1.5'} font-semibold border-r border-slate-200 dark:border-slate-700`}
+                className={`${compact ? 'w-[40%] px-2 py-1.5' : 'w-[36%] px-2.5 py-1.5'} font-semibold border-r border-slate-200 dark:border-slate-700`}
               >
                 Attribute
               </th>
               <th className={`${compact ? 'px-2 py-1.5' : 'px-2.5 py-1.5'} font-semibold`}>
                 Value
               </th>
+              {onDeleteProperty && <th className="w-7 px-1 py-1.5" aria-label="Actions" />}
             </tr>
           </thead>
           <tbody className="divide-y divide-slate-200 dark:divide-slate-800 text-[11.5px]">
             {rows.length === 0 ? (
               <tr>
                 <td
-                  colSpan={2}
+                  colSpan={onDeleteProperty ? 3 : 2}
                   className="px-3 py-4 text-center text-slate-400 dark:text-slate-500 text-[11px]"
                 >
-                  {totalCount === 0 ? 'No attributes on this feature.' : 'No matching attributes.'}
+                  {totalCount === 0
+                    ? isEditable
+                      ? 'No attributes yet — add a Key / Value pair below.'
+                      : 'No attributes on this feature.'
+                    : 'No matching attributes.'}
                 </td>
               </tr>
             ) : (
               rows.map(([k, v]) => {
                 const isEmpty = v === null || v === undefined || v === '';
                 const isNumber = typeof v === 'number';
+                const displayVal =
+                  draftValues[k] !== undefined
+                    ? draftValues[k]
+                    : v === null || v === undefined
+                      ? ''
+                      : String(v);
+
                 return (
                   <tr
                     key={k}
-                    className="odd:bg-white even:bg-slate-50/75 dark:odd:bg-[#11161f] dark:even:bg-[#161d29] hover:bg-emerald-50/60 dark:hover:bg-emerald-950/30 transition-colors"
+                    className="group odd:bg-white even:bg-slate-50/75 dark:odd:bg-[#11161f] dark:even:bg-[#161d29] hover:bg-emerald-50/60 dark:hover:bg-emerald-950/30 transition-colors"
                   >
                     <td
-                      className={`${compact ? 'px-2 py-1' : 'px-2.5 py-1.5'} align-top font-mono text-[11px] font-medium text-slate-600 dark:text-slate-300 border-r border-slate-200 dark:border-slate-800 break-words select-text`}
+                      className={`${compact ? 'px-2 py-1' : 'px-2.5 py-1.5'} align-middle font-mono text-[11px] font-medium text-slate-600 dark:text-slate-300 border-r border-slate-200 dark:border-slate-800 break-words select-text`}
                     >
                       {k}
                     </td>
                     <td
-                      className={`${compact ? 'px-2 py-1' : 'px-2.5 py-1.5'} align-top text-slate-900 dark:text-slate-100 break-words whitespace-pre-wrap select-text ${
-                        isNumber ? 'font-mono tabular-nums' : ''
-                      }`}
+                      className={`${compact ? 'px-1.5 py-0.5' : 'px-2 py-1'} align-middle text-slate-900 dark:text-slate-100 break-words`}
                     >
-                      {isEmpty ? (
+                      {onUpdateProperty ? (
+                        <input
+                          type="text"
+                          value={displayVal}
+                          placeholder="—"
+                          onChange={(e) => {
+                            const nextRaw = e.target.value;
+                            setDraftValues((prev) => ({ ...prev, [k]: nextRaw }));
+                            // Avoid prematurely converting intermediate numeric states like "-" or "12."
+                            if (nextRaw === '-' || /^-?\d+\.$/.test(nextRaw.trim())) {
+                              onUpdateProperty(k, nextRaw);
+                            } else {
+                              onUpdateProperty(k, parseAttributeInputValue(nextRaw));
+                            }
+                          }}
+                          onBlur={() => {
+                            if (draftValues[k] !== undefined) {
+                              onUpdateProperty(k, parseAttributeInputValue(draftValues[k]));
+                              setDraftValues((prev) => {
+                                const copy = { ...prev };
+                                delete copy[k];
+                                return copy;
+                              });
+                            }
+                          }}
+                          className={`w-full px-1.5 py-0.5 rounded bg-transparent hover:bg-white/80 dark:hover:bg-slate-900/70 focus:bg-white dark:focus:bg-slate-950 border border-transparent focus:border-emerald-500 focus:outline-none text-[11.5px] text-slate-900 dark:text-slate-100 placeholder:text-slate-400 ${
+                            isNumber ? 'font-mono tabular-nums' : ''
+                          }`}
+                        />
+                      ) : isEmpty ? (
                         <span className="text-slate-400 dark:text-slate-600">—</span>
                       ) : (
-                        String(v)
+                        <span
+                          className={`whitespace-pre-wrap select-text ${
+                            isNumber ? 'font-mono tabular-nums' : ''
+                          }`}
+                        >
+                          {String(v)}
+                        </span>
                       )}
                     </td>
+                    {onDeleteProperty && (
+                      <td className="px-1 py-0.5 align-middle text-center">
+                        <button
+                          type="button"
+                          onClick={() => onDeleteProperty(k)}
+                          title={`Delete "${k}" attribute`}
+                          className="p-1 rounded text-slate-400 opacity-50 group-hover:opacity-100 hover:text-rose-500 hover:bg-rose-500/10 transition-all"
+                        >
+                          <Trash2 className="w-3 h-3" />
+                        </button>
+                      </td>
+                    )}
                   </tr>
                 );
               })
@@ -115,6 +211,39 @@ export const AttributeKeyValueTable: React.FC<AttributeKeyValueTableProps> = ({
           </tbody>
         </table>
       </div>
+
+      {/* Inline Add Key-Value Pair Bar */}
+      {onAddProperty && (
+        <form
+          onSubmit={handleSubmitNewPair}
+          className="flex items-center gap-1 pt-0.5"
+        >
+          <input
+            ref={keyInputRef}
+            type="text"
+            value={newKey}
+            onChange={(e) => setNewKey(e.target.value)}
+            placeholder="New key..."
+            className="w-[38%] px-2 py-1 text-[11px] font-mono rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-800 dark:text-slate-100 placeholder:text-slate-400 focus:outline-none focus:border-emerald-500"
+          />
+          <input
+            type="text"
+            value={newVal}
+            onChange={(e) => setNewVal(e.target.value)}
+            placeholder="Value..."
+            className="flex-1 min-w-0 px-2 py-1 text-[11px] rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-800 dark:text-slate-100 placeholder:text-slate-400 focus:outline-none focus:border-emerald-500"
+          />
+          <button
+            type="submit"
+            disabled={!newKey.trim()}
+            title="Add Key-Value pair to feature"
+            className="px-2 py-1 rounded text-[11px] font-medium bg-emerald-600 hover:bg-emerald-500 disabled:opacity-40 disabled:cursor-not-allowed text-white flex items-center gap-1 shrink-0 transition-colors"
+          >
+            <Plus className="w-3 h-3" />
+            <span>Add</span>
+          </button>
+        </form>
+      )}
     </div>
   );
 };
@@ -124,6 +253,9 @@ interface FeatureIdentifyPopupProps {
   feature: GeoFeature;
   units: UnitsSystem;
   crs: string;
+  onUpdateFeatureProperty?: (layerId: string, featureId: string, key: string, value: string | number) => void;
+  onAddFeatureProperty?: (layerId: string, key: string, value: string | number, targetFeatureIds?: string[]) => void;
+  onDeleteFeatureProperty?: (layerId: string, key: string, targetFeatureIds?: string[]) => void;
   onOpenAttributeTable: () => void;
   onClose: () => void;
 }
@@ -174,6 +306,9 @@ export const FeatureIdentifyPopup: React.FC<FeatureIdentifyPopupProps> = ({
   feature,
   units,
   crs,
+  onUpdateFeatureProperty,
+  onAddFeatureProperty,
+  onDeleteFeatureProperty,
   onOpenAttributeTable,
   onClose,
 }) => {
@@ -294,7 +429,25 @@ export const FeatureIdentifyPopup: React.FC<FeatureIdentifyPopupProps> = ({
 
       {/* Organized Key/Value Attribute Table */}
       <div className="p-2.5 bg-slate-50/50 dark:bg-[#131922]">
-        <AttributeKeyValueTable properties={feature.properties} maxHeightClass="max-h-[400px]" />
+        <AttributeKeyValueTable
+          properties={feature.properties}
+          maxHeightClass="max-h-[360px]"
+          onUpdateProperty={
+            onUpdateFeatureProperty
+              ? (k, v) => onUpdateFeatureProperty(layer.id, feature.id, k, v)
+              : undefined
+          }
+          onAddProperty={
+            onAddFeatureProperty
+              ? (k, v) => onAddFeatureProperty(layer.id, k, v, [feature.id])
+              : undefined
+          }
+          onDeleteProperty={
+            onDeleteFeatureProperty
+              ? (k) => onDeleteFeatureProperty(layer.id, k, [feature.id])
+              : undefined
+          }
+        />
       </div>
 
       {/* Geometry Summary & Attribute Table Footer */}

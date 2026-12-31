@@ -178,14 +178,21 @@ export const ContourModal: React.FC<ContourModalProps> = ({
         },
         metadata: {
           elevationSource: res.source,
-          elevationRange: `${res.minM.toFixed(1)}m – ${res.maxM.toFixed(1)}m`,
+          elevationRange:
+            intervalUnit === 'ft'
+              ? `${Math.round(res.minM / 0.3048)}ft – ${Math.round(res.maxM / 0.3048)}ft`
+              : `${res.minM.toFixed(1)}m – ${res.maxM.toFixed(1)}m`,
           gridResolution: res.gridSize,
           ...(activeCropMask ? { cropBoundary: activeCropMask.label } : {}),
         },
       };
+      const rangeSummary =
+        intervalUnit === 'ft'
+          ? `${Math.round(res.minM / 0.3048)}ft–${Math.round(res.maxM / 0.3048)}ft`
+          : `${res.minM.toFixed(0)}m–${res.maxM.toFixed(0)}m`;
       onAddContourLayer(
         newLayer,
-        `Generated ${res.features.length} contour lines${activeCropMask ? ` cropped to "${activeCropMask.label}"` : ''} (${res.source}, ${res.minM.toFixed(0)}m–${res.maxM.toFixed(0)}m)`
+        `Generated ${res.features.length} contour lines${activeCropMask ? ` cropped to "${activeCropMask.label}"` : ''} (${res.source}, ${rangeSummary})`
       );
       onClose();
     } catch (err) {

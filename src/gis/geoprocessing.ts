@@ -2,7 +2,69 @@
  * Geospatial Processing & Vector Geometry Engine
  * Pure TypeScript algorithms + Pluggable Adapter Registry for GDAL/OGR, PROJ, Turf, MBTiles.
  */
-import type { BBox, GeoFeature, GeospatialEngineAdapter, LonLat } from './types';
+import type { BBox, GeoFeature, GeospatialEngineAdapter, LonLat, UnitsSystem } from './types';
+
+export const FT_PER_M = 3.280839895013123;
+export const SQM_PER_ACRE = 4046.8564224;
+export const SQM_PER_HECTARE = 10000;
+
+/** Build an elevation attribute key/value matching the active project unit system */
+export function elevationAttributeForUnits(
+  elevM: number,
+  units: UnitsSystem
+): { key: 'elevation_ft' | 'elevation_m'; value: number; unitLabel: 'ft' | 'm' } {
+  if (units === 'imperial') {
+    return {
+      key: 'elevation_ft',
+      value: Number((elevM * FT_PER_M).toFixed(2)),
+      unitLabel: 'ft',
+    };
+  }
+  return {
+    key: 'elevation_m',
+    value: Number(elevM.toFixed(2)),
+    unitLabel: 'm',
+  };
+}
+
+/** Build a linear distance/length/perimeter/buffer attribute key/value matching the active project units */
+export function distanceAttributeForUnits(
+  distM: number,
+  units: UnitsSystem,
+  prefix: 'length' | 'distance' | 'perimeter' | 'buffer' = 'length'
+): { key: string; value: number; unitLabel: 'ft' | 'm' } {
+  if (units === 'imperial') {
+    return {
+      key: `${prefix}_ft`,
+      value: Number((distM * FT_PER_M).toFixed(1)),
+      unitLabel: 'ft',
+    };
+  }
+  return {
+    key: `${prefix}_m`,
+    value: Number(distM.toFixed(1)),
+    unitLabel: 'm',
+  };
+}
+
+/** Build a polygon area attribute key/value matching the active project units */
+export function areaAttributeForUnits(
+  areaSqM: number,
+  units: UnitsSystem
+): { key: 'area_acres' | 'area_ha'; value: number; unitLabel: 'ac' | 'ha' } {
+  if (units === 'imperial') {
+    return {
+      key: 'area_acres',
+      value: Number((areaSqM / SQM_PER_ACRE).toFixed(2)),
+      unitLabel: 'ac',
+    };
+  }
+  return {
+    key: 'area_ha',
+    value: Number((areaSqM / SQM_PER_HECTARE).toFixed(3)),
+    unitLabel: 'ha',
+  };
+}
 
 export const ENGINE_ADAPTERS: GeospatialEngineAdapter[] = [
   {
@@ -173,10 +235,15 @@ export function simplifyFeature(feature: GeoFeature, toleranceMeters = 35): GeoF
 }
 
 /** Generate circular/offset polygon buffer around a Point, LineString, or Polygon */
-export function bufferFeature(feature: GeoFeature, radiusMeters: number): GeoFeature {
+export function bufferFeature(
+  feature: GeoFeature,
+  radiusMeters: number,
+  units: UnitsSystem = 'metric'
+): GeoFeature {
   const radiusLat = radiusMeters / 110975;
 
   const getLonScale = (lat: number) => radiusMeters / (111320 * Math.cos((lat * Math.PI) / 180));
+  const bufAttr = distanceAttributeForUnits(radiusMeters, units, 'buffer');
 
   if (feature.geometry.type === 'Point') {
     const [lon, lat] = feature.geometry.coordinates as LonLat;
@@ -187,12 +254,14 @@ export function bufferFeature(feature: GeoFeature, radiusMeters: number): GeoFea
       const a = (i / steps) * Math.PI * 2;
       ring.push([lon + Math.cos(a) * rx, lat + Math.sin(a) * radiusLat]);
     }
+    const areaAttr = areaAttributeForUnits(polygonAreaSqM(ring), units);
     return {
       id: `${feature.id}-buf`,
       geometry: { type: 'Polygon', coordinates: [ring] },
       properties: {
         ...feature.properties,
-        buffer_m: radiusMeters,
+        [bufAttr.key]: bufAttr.value,
+        [areaAttr.key]: areaAttr.value,
         source_id: feature.id,
       },
     };
@@ -215,12 +284,14 @@ export function bufferFeature(feature: GeoFeature, radiusMeters: number): GeoFea
       rightSide.unshift([pts[i][0] - nx * rx, pts[i][1] - ny * radiusLat]);
     }
     const ring = [...leftSide, ...rightSide, leftSide[0]];
+    const areaAttr = areaAttributeForUnits(polygonAreaSqM(ring), units);
     return {
       id: `${feature.id}-buf`,
       geometry: { type: 'Polygon', coordinates: [ring] },
       properties: {
         ...feature.properties,
-        buffer_m: radiusMeters,
+        [bufAttr.key]: bufAttr.value,
+        [areaAttr.key]: areaAttr.value,
         source_id: feature.id,
       },
     };
@@ -237,12 +308,14 @@ export function bufferFeature(feature: GeoFeature, radiusMeters: number): GeoFea
     const len = Math.hypot(dx, dy) || 1;
     return [x + (dx / len) * rx, y + (dy / len) * radiusLat];
   });
+  const areaAttr = areaAttributeForUnits(polygonAreaSqM(expanded), units);
   return {
     id: `${feature.id}-buf`,
     geometry: { type: 'Polygon', coordinates: [expanded] },
     properties: {
       ...feature.properties,
-      buffer_m: radiusMeters,
+      [bufAttr.key]: bufAttr.value,
+      [areaAttr.key]: areaAttr.value,
       source_id: feature.id,
     },
   };
@@ -313,7 +386,11 @@ function convexHull(points: LonLat[]): LonLat[] {
   return hull;
 }
 
-export function dissolveFeatures(features: GeoFeature[], groupField?: string): GeoFeature[] {
+export function dissolveFeatures(
+  features: GeoFeature[],
+  groupField?: string,
+  units: UnitsSystem = 'metric'
+): GeoFeature[] {
   const groups = new Map<string, GeoFeature[]>();
   for (const f of features) {
     const key = groupField ? String(f.properties[groupField] ?? 'Ungrouped') : 'Dissolved';
@@ -336,13 +413,16 @@ export function dissolveFeatures(features: GeoFeature[], groupField?: string): G
     }
     const hull = convexHull(allPts);
     if (hull.length >= 4) {
+      const areaAttr = areaAttributeForUnits(polygonAreaSqM(hull), units);
+      const perimAttr = distanceAttributeForUnits(polylineLengthM(hull), units, 'perimeter');
       dissolved.push({
         id: `dissolve-${idx++}`,
         geometry: { type: 'Polygon', coordinates: [hull] },
         properties: {
           group: key,
           source_count: list.length,
-          area_acres: Number((polygonAreaSqM(hull) / 4046.8564).toFixed(2)),
+          [areaAttr.key]: areaAttr.value,
+          [perimAttr.key]: perimAttr.value,
         },
       });
     }
@@ -351,7 +431,10 @@ export function dissolveFeatures(features: GeoFeature[], groupField?: string): G
 }
 
 /** Merge multiple selected features into one unified feature */
-export function mergeFeatures(features: GeoFeature[]): GeoFeature | null {
+export function mergeFeatures(
+  features: GeoFeature[],
+  units: UnitsSystem = 'metric'
+): GeoFeature | null {
   if (features.length < 2) return null;
   const first = features[0];
   if (first.geometry.type === 'LineString') {
@@ -361,12 +444,17 @@ export function mergeFeatures(features: GeoFeature[]): GeoFeature | null {
         mergedCoords.push(...(f.geometry.coordinates as LonLat[]));
       }
     });
+    const lenAttr = distanceAttributeForUnits(polylineLengthM(mergedCoords), units, 'length');
+    const nextProps = { ...first.properties };
+    delete nextProps.length_m;
+    delete nextProps.length_ft;
     return {
       id: `merged-${Date.now()}`,
       geometry: { type: 'LineString', coordinates: mergedCoords },
       properties: {
-        ...first.properties,
+        ...nextProps,
         name: `${String(first.properties.name ?? 'Line')} (Merged ${features.length})`,
+        [lenAttr.key]: lenAttr.value,
       },
     };
   }
@@ -378,13 +466,22 @@ export function mergeFeatures(features: GeoFeature[]): GeoFeature | null {
       }
     });
     const hull = convexHull(pts);
+    const areaAttr = areaAttributeForUnits(polygonAreaSqM(hull), units);
+    const perimAttr = distanceAttributeForUnits(polylineLengthM(hull), units, 'perimeter');
+    const nextProps = { ...first.properties };
+    delete nextProps.area_acres;
+    delete nextProps.area_ha;
+    delete nextProps.acreage;
+    delete nextProps.perimeter_m;
+    delete nextProps.perimeter_ft;
     return {
       id: `merged-${Date.now()}`,
       geometry: { type: 'Polygon', coordinates: [hull] },
       properties: {
-        ...first.properties,
+        ...nextProps,
         name: `${String(first.properties.name ?? 'Polygon')} (Merged ${features.length})`,
-        acreage: Number((polygonAreaSqM(hull) / 4046.8564).toFixed(2)),
+        [areaAttr.key]: areaAttr.value,
+        [perimAttr.key]: perimAttr.value,
       },
     };
   }
@@ -392,7 +489,11 @@ export function mergeFeatures(features: GeoFeature[]): GeoFeature | null {
 }
 
 /** Split a LineString at its nearest vertex to clickPt */
-export function splitLineFeatureAtPoint(feature: GeoFeature, clickPt: LonLat): [GeoFeature, GeoFeature] | null {
+export function splitLineFeatureAtPoint(
+  feature: GeoFeature,
+  clickPt: LonLat,
+  units: UnitsSystem = 'metric'
+): [GeoFeature, GeoFeature] | null {
   if (feature.geometry.type !== 'LineString') return null;
   const coords = feature.geometry.coordinates as LonLat[];
   if (coords.length < 3) return null;
@@ -407,15 +508,24 @@ export function splitLineFeatureAtPoint(feature: GeoFeature, clickPt: LonLat): [
     }
   }
 
+  const coordsA = coords.slice(0, bestIdx + 1);
+  const coordsB = coords.slice(bestIdx);
+  const lenA = distanceAttributeForUnits(polylineLengthM(coordsA), units, 'length');
+  const lenB = distanceAttributeForUnits(polylineLengthM(coordsB), units, 'length');
+
+  const baseProps = { ...feature.properties };
+  delete baseProps.length_m;
+  delete baseProps.length_ft;
+
   const partA: GeoFeature = {
     id: `${feature.id}-A`,
-    geometry: { type: 'LineString', coordinates: coords.slice(0, bestIdx + 1) },
-    properties: { ...feature.properties, segment: 'Part A' },
+    geometry: { type: 'LineString', coordinates: coordsA },
+    properties: { ...baseProps, segment: 'Part A', [lenA.key]: lenA.value },
   };
   const partB: GeoFeature = {
     id: `${feature.id}-B`,
-    geometry: { type: 'LineString', coordinates: coords.slice(bestIdx) },
-    properties: { ...feature.properties, segment: 'Part B' },
+    geometry: { type: 'LineString', coordinates: coordsB },
+    properties: { ...baseProps, segment: 'Part B', [lenB.key]: lenB.value },
   };
   return [partA, partB];
 }

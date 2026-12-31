@@ -93,6 +93,40 @@ export interface ElevationGridData {
   georeferenced?: boolean;
 }
 
+export interface GeoreferencedImageData {
+  imageUrl: string;
+  image: HTMLImageElement;
+  width: number;
+  height: number;
+  bbox: BBox;
+  /** Four outer corners in WGS84 [lon, lat]: [topLeft, topRight, bottomRight, bottomLeft] */
+  corners: [LonLat, LonLat, LonLat, LonLat];
+  hasRotation: boolean;
+  worldFile?: {
+    A: number;
+    D: number;
+    B: number;
+    E: number;
+    C: number;
+    F: number;
+    fileName: string;
+  };
+  georeferenced: boolean;
+  sourceFileName: string;
+}
+
+export interface MBTilesLayerInfo {
+  archiveId: string;
+  fileName: string;
+  format: string;
+  scheme: 'tms' | 'xyz';
+  minZoom: number;
+  maxZoom: number;
+  availableZooms: number[];
+  tileCount: number;
+  bounds: BBox;
+}
+
 export type LayerKind = 'vector' | 'raster' | 'xyz' | 'wms' | 'wmts';
 
 export interface GISLayer {
@@ -104,7 +138,7 @@ export interface GISLayer {
   opacity: number; // 0..1
   blendMode: BlendMode;
   crs: string; // e.g. 'EPSG:4326', 'EPSG:3857', 'EPSG:26917'
-  format: string; // e.g. 'GeoJSON', 'USGS 3DEP DEM', 'XYZ Tiles', 'Shapefile'
+  format: string; // e.g. 'GeoJSON', 'USGS 3DEP DEM', 'XYZ Tiles', 'MBTiles', 'JPG + JGW'
   sourceUrl?: string;
   wmsLayers?: string;
   attribution?: string;
@@ -113,6 +147,8 @@ export interface GISLayer {
   symbology?: VectorSymbology;
   rasterShader?: RasterShaderConfig;
   elevationGrid?: ElevationGridData;
+  georeferencedImage?: GeoreferencedImageData;
+  mbtiles?: MBTilesLayerInfo;
   bounds?: BBox;
   metadata?: Record<string, string>;
   locked?: boolean;

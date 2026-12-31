@@ -45,6 +45,9 @@ interface InspectorPanelProps {
   onOpenProfileWindow: () => void;
   onClearProfile: () => void;
   onOpenAttributeTable?: () => void;
+  onUpdateFeatureProperty?: (layerId: string, featureId: string, key: string, value: string | number) => void;
+  onAddFeatureProperty?: (layerId: string, key: string, value: string | number, targetFeatureIds?: string[]) => void;
+  onDeleteFeatureProperty?: (layerId: string, key: string, targetFeatureIds?: string[]) => void;
   onVectorOp: (op: 'buffer' | 'simplify' | 'merge' | 'dissolve' | 'clip') => void;
   onToggleOffline: () => void;
   onCollapse: () => void;
@@ -68,6 +71,9 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
   onOpenProfileWindow,
   onClearProfile,
   onOpenAttributeTable,
+  onUpdateFeatureProperty,
+  onAddFeatureProperty,
+  onDeleteFeatureProperty,
   onVectorOp,
   onToggleOffline,
   onCollapse,
@@ -414,7 +420,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                       onClick={() => onVectorOp('buffer')}
                       className="px-2 py-1.5 text-[11px] font-medium rounded border border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-800 dark:text-slate-200"
                     >
-                      Buffer (+150m)
+                      Buffer ({units === 'imperial' ? '+500ft' : '+150m'})
                     </button>
                     <button
                       type="button"
@@ -525,8 +531,35 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                 </div>
                 <AttributeKeyValueTable
                   properties={selectedFeature.feature.properties}
-                  maxHeightClass="max-h-[460px]"
+                  maxHeightClass="max-h-[420px]"
                   compact
+                  onUpdateProperty={
+                    onUpdateFeatureProperty
+                      ? (k, v) =>
+                          onUpdateFeatureProperty(
+                            selectedFeature.layer.id,
+                            selectedFeature.feature.id,
+                            k,
+                            v
+                          )
+                      : undefined
+                  }
+                  onAddProperty={
+                    onAddFeatureProperty
+                      ? (k, v) =>
+                          onAddFeatureProperty(selectedFeature.layer.id, k, v, [
+                            selectedFeature.feature.id,
+                          ])
+                      : undefined
+                  }
+                  onDeleteProperty={
+                    onDeleteFeatureProperty
+                      ? (k) =>
+                          onDeleteFeatureProperty(selectedFeature.layer.id, k, [
+                            selectedFeature.feature.id,
+                          ])
+                      : undefined
+                  }
                 />
               </div>
             )}

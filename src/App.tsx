@@ -25,26 +25,40 @@ import {
   DEFAULT_SETTINGS,
 } from './gis/sampleProject';
 import { formatCoordinate, zoomToScaleDenominator } from './gis/crs';
-import { computeElevationProfileLive, sampleSyntheticElevationM } from './gis/elevation';
 import {
+  computeElevationProfileLive,
+  sampleSyntheticElevationM,
+  sampleUSGS1mElevationAtPoint,
+} from './gis/elevation';
+import {
+  areaAttributeForUnits,
   bufferFeature,
   clipFeaturesToBBox,
   computeFeaturesBBox,
   dissolveFeatures,
+  distanceAttributeForUnits,
+  elevationAttributeForUnits,
   mergeFeatures,
+  polygonAreaSqM,
+  polylineLengthM,
   simplifyFeature,
   splitLineFeatureAtPoint,
 } from './gis/geoprocessing';
 import {
   buildWebProjectManifest,
-  exportKMZBlob,
-  layersToKML,
   layerToCSVWKT,
   layerToGeoJSON,
   parseImportedKMZFile,
   parseImportedVectorFile,
   triggerBrowserDownload,
 } from './gis/formats';
+import {
+  exportLayersToGeoPackageBlob,
+  exportMergedLayersToCSVWKT,
+  exportMergedLayersToGeoJSON,
+  exportMergedLayersToKML,
+  exportMergedLayersToKMZBlob,
+} from './gis/geopackage';
 import { MenuBar, type MenuGroupSpec } from './components/MenuBar';
 import { Toolbar } from './components/Toolbar';
 import { LayerPanel, type LayerExportFormat } from './components/LayerPanel';
@@ -63,11 +77,25 @@ import { TerrainProfileModal } from './components/TerrainProfileModal';
 import { FeatureIdentifyPopup } from './components/FeatureIdentifyPopup';
 import { TerrainCompareModal, type CompareSessionEntry } from './components/TerrainCompareModal';
 import {
+  RasterCalculatorModal,
+  type RasterCalcSessionState,
+} from './components/RasterCalculatorModal';
+import {
   createDEMLayerFromGrid,
   elevationGridToASCIIGrid,
   elevationGridToGeoTIFFBlob,
   parseDEMFile,
+  sampleElevationGridAt,
 } from './gis/demCompare';
+import {
+  importMBTilesFile,
+  releaseAllLocalMBTilesArchives,
+  releaseLocalMBTilesArchive,
+} from './gis/mbtilesStore';
+import {
+  applyWorldFileToImageLayer,
+  loadGeoreferencedImageLayer,
+} from './gis/worldFile';
 
 const SETTINGS_STORAGE_KEY = 'topopress-gis-settings-v1';
 
@@ -93,6 +121,9 @@ function loadSavedSettings(): AppSettings {
 
 export default function App() {
   const [projectName, setProjectName] = useState('Untitled Project');
+  const [projectHasCustomName, setProjectHasCustomName] = useState(false);
+  const [showSaveProjectModal, setShowSaveProjectModal] = useState(false);
+  const [saveProjectNameDraft, setSaveProjectNameDraft] = useState('');
   const [settings, setSettings] = useState<AppSettings>(loadSavedSettings);
   const [customCrsList, setCustomCrsList] = useState<CRSDefinition[]>([]);
 
@@ -103,6 +134,7 @@ export default function App() {
   const [bookmarks, setBookmarks] = useState<Bookmark[]>([]);
 
   const [activeLayerId, setActiveLayerId] = useState<string | null>(null);
+  const [selectedLayerIds, setSelectedLayerIds] = useState<Set<string>>(new Set());
   const [attributeLayerId, setAttributeLayerId] = useState<string | null>(null);
   const [selectedFeatureIds, setSelectedFeatureIds] = useState<Set<string>>(new Set());
 
@@ -140,7 +172,11 @@ export default function App() {
   const [showContourModal, setShowContourModal] = useState(false);
   const [showTerrainCompareModal, setShowTerrainCompareModal] = useState(false);
   const [compareSessionEntries, setCompareSessionEntries] = useState<CompareSessionEntry[]>([]);
-  const [cropDrawReturnTo, setCropDrawReturnTo] = useState<'compare' | 'contour' | 'export' | null>(null);
+  const [showRasterCalcModal, setShowRasterCalcModal] = useState(false);
+  const [rasterCalcSession, setRasterCalcSession] = useState<RasterCalcSessionState | null>(null);
+  const [cropDrawReturnTo, setCropDrawReturnTo] = useState<
+    'compare' | 'contour' | 'export' | 'raster-calc' | null
+  >(null);
   const [exportReturnFormat, setExportReturnFormat] = useState<ExportFormatId>('jpg-jgw');
   const [pendingCropMaskId, setPendingCropMaskId] = useState<string | null>(null);
   const [showOnlineModal, setShowOnlineModal] = useState(false);
@@ -154,6 +190,9 @@ export default function App() {
   const projectInputRef = useRef<HTMLInputElement>(null);
   const canvasExportRef = useRef<HTMLCanvasElement | null>(null);
   const profileAbortRef = useRef<AbortController | null>(null);
+  const pendingWorldFilesRef = useRef<Map<string, { text: string; fileName: string }>>(new Map());
+  const pendingPrjFilesRef = useRef<Map<string, string>>(new Map());
+  const [isWorkspaceFileDrag, setIsWorkspaceFileDrag] = useState(false);
   const [resizingSide, setResizingSide] = useState<'left' | 'right' | null>(null);
 
   const startPanelResize = useCallback(
@@ -304,9 +343,64 @@ export default function App() {
     });
   };
 
+  // Layer multi-selection (Click = single, Ctrl/Cmd+Click = toggle, Shift+Click = range)
+  const handleSelectLayer = useCallback(
+    (id: string, modifiers?: { ctrlOrMeta?: boolean; shift?: boolean }) => {
+      if (modifiers?.ctrlOrMeta) {
+        setSelectedLayerIds((prev) => {
+          const next = new Set(prev);
+          if (activeLayerId && next.size === 0 && layers.some((l) => l.id === activeLayerId)) {
+            next.add(activeLayerId);
+          }
+          if (next.has(id)) {
+            next.delete(id);
+          } else {
+            next.add(id);
+          }
+          return next;
+        });
+        setActiveLayerId(id);
+        return;
+      }
+
+      if (modifiers?.shift && activeLayerId) {
+        const startIdx = layers.findIndex((l) => l.id === activeLayerId);
+        const endIdx = layers.findIndex((l) => l.id === id);
+        if (startIdx !== -1 && endIdx !== -1) {
+          const lo = Math.min(startIdx, endIdx);
+          const hi = Math.max(startIdx, endIdx);
+          setSelectedLayerIds(new Set(layers.slice(lo, hi + 1).map((l) => l.id)));
+          setActiveLayerId(id);
+          return;
+        }
+      }
+
+      setActiveLayerId(id);
+      setSelectedLayerIds(new Set([id]));
+    },
+    [activeLayerId, layers]
+  );
+
+  const handleClearLayerSelection = useCallback(() => {
+    setSelectedLayerIds(activeLayerId ? new Set([activeLayerId]) : new Set());
+  }, [activeLayerId]);
+
   const handleDeleteLayer = (id: string) => {
+    const doomed = layers.find((l) => l.id === id);
+    if (doomed?.mbtiles) {
+      releaseLocalMBTilesArchive(doomed.mbtiles.archiveId);
+    }
+    if (doomed?.georeferencedImage?.imageUrl) {
+      URL.revokeObjectURL(doomed.georeferencedImage.imageUrl);
+    }
     commitLayers((prev) => prev.filter((l) => l.id !== id));
     if (activeLayerId === id) setActiveLayerId(null);
+    setSelectedLayerIds((prev) => {
+      if (!prev.has(id)) return prev;
+      const next = new Set(prev);
+      next.delete(id);
+      return next;
+    });
     notify('Removed layer');
   };
 
@@ -370,6 +464,66 @@ export default function App() {
     setBookmarks((prev) => prev.filter((b) => b.id !== id));
     if (activeBookmark?.id === id) setActiveBookmark(null);
   };
+
+  // Sample exact elevation from USGS 3DEP 1m DEM for a digitized or moved Point feature
+  const hydratePointElevationFromUSGS1m = useCallback(
+    (targetLayerId: string, featureId: string, coord: LonLat, featureLabel: string) => {
+      const activeUnits = settings.units;
+      const applyElevation = (elevM: number, sourceLabel: string) => {
+        const elevAttr = elevationAttributeForUnits(elevM, activeUnits);
+        setLayers((prev) =>
+          prev.map((l) => {
+            if (l.id !== targetLayerId || !l.features) return l;
+            return {
+              ...l,
+              features: l.features.map((f) => {
+                if (f.id !== featureId) return f;
+                const nextProps = { ...f.properties };
+                delete nextProps.elevation_m;
+                delete nextProps.elevation_ft;
+                nextProps[elevAttr.key] = elevAttr.value;
+                nextProps.elevation_source = sourceLabel;
+                return { ...f, properties: nextProps };
+              }),
+            };
+          })
+        );
+        notify(`${featureLabel}: ${elevAttr.value.toLocaleString()} ${elevAttr.unitLabel} (${sourceLabel})`);
+      };
+
+      const fallbackSampleLocal = () => {
+        let sampledElev = Number.NaN;
+        for (const l of layers) {
+          if (l.visible && l.elevationGrid) {
+            const v = sampleElevationGridAt(l.elevationGrid, coord[0], coord[1], 'bilinear');
+            if (Number.isFinite(v)) {
+              sampledElev = v;
+              break;
+            }
+          }
+        }
+        if (Number.isFinite(sampledElev)) {
+          applyElevation(sampledElev, 'Loaded DEM Layer');
+        } else {
+          applyElevation(sampleSyntheticElevationM(coord[0], coord[1]), 'Offline Fallback');
+        }
+      };
+
+      if (settings.offlineMode) {
+        fallbackSampleLocal();
+        return;
+      }
+
+      void sampleUSGS1mElevationAtPoint(coord[0], coord[1]).then((live) => {
+        if (live) {
+          applyElevation(live.elevationM, live.source);
+        } else {
+          fallbackSampleLocal();
+        }
+      });
+    },
+    [layers, notify, settings.offlineMode, settings.units]
+  );
 
   const handleAddFeature = (layerId: string, feature: GeoFeature) => {
     // If the user is drawing a polygon crop boundary for Terrain Compare or Contours, save it
@@ -435,6 +589,8 @@ export default function App() {
         setShowTerrainCompareModal(true);
       } else if (returnTarget === 'contour') {
         setShowContourModal(true);
+      } else if (returnTarget === 'raster-calc') {
+        setShowRasterCalcModal(true);
       } else {
         setExportModalTab('formats');
       }
@@ -450,14 +606,24 @@ export default function App() {
         )
       );
       setSelectedFeatureIds(new Set([feature.id]));
-      notify(`Added ${feature.geometry.type} to layer`);
+      if (feature.geometry.type === 'Point' && !settings.offlineMode) {
+        hydratePointElevationFromUSGS1m(
+          layerId,
+          feature.id,
+          feature.geometry.coordinates as LonLat,
+          String(feature.properties.name ?? 'Point')
+        );
+      } else {
+        notify(`Added ${feature.geometry.type} to layer`);
+      }
       return;
     }
 
     const gType = feature.geometry.type;
     const color = gType === 'Point' ? '#f59e0b' : gType === 'LineString' ? '#38bdf8' : '#10b981';
+    const newLayerId = `digitized-${Date.now()}`;
     const newLayer: GISLayer = {
-      id: `digitized-${Date.now()}`,
+      id: newLayerId,
       name: gType === 'Point' ? 'Digitized Points' : gType === 'LineString' ? 'Digitized Lines' : 'Digitized Polygons',
       kind: 'vector',
       group: 'Digitizing',
@@ -483,7 +649,16 @@ export default function App() {
     commitLayers((prev) => [newLayer, ...prev]);
     setActiveLayerId(newLayer.id);
     setSelectedFeatureIds(new Set([feature.id]));
-    notify(`Created "${newLayer.name}" and added ${gType}`);
+    if (gType === 'Point' && !settings.offlineMode) {
+      hydratePointElevationFromUSGS1m(
+        newLayerId,
+        feature.id,
+        feature.geometry.coordinates as LonLat,
+        String(feature.properties.name ?? 'Point')
+      );
+    } else {
+      notify(`Created "${newLayer.name}" and added ${gType}`);
+    }
   };
 
   const handleUpdateFeatureVertex = (
@@ -505,17 +680,51 @@ export default function App() {
             if (f.geometry.type === 'LineString') {
               const coords = [...(f.geometry.coordinates as LonLat[])];
               coords[vertexIdx] = newCoord;
-              return { ...f, geometry: { type: 'LineString', coordinates: coords } };
+              const lenAttr = distanceAttributeForUnits(polylineLengthM(coords), settings.units, 'length');
+              const nextProps = { ...f.properties };
+              if ('length_m' in nextProps || 'length_ft' in nextProps) {
+                delete nextProps.length_m;
+                delete nextProps.length_ft;
+                nextProps[lenAttr.key] = lenAttr.value;
+              }
+              return { ...f, geometry: { type: 'LineString', coordinates: coords }, properties: nextProps };
             }
             const rings = (f.geometry.coordinates as LonLat[][]).map((r) => [...r]);
             if (rings[0]) {
               rings[0][vertexIdx] = newCoord;
               if (vertexIdx === 0 && rings[0].length > 1) rings[0][rings[0].length - 1] = newCoord;
             }
-            return { ...f, geometry: { type: 'Polygon', coordinates: rings } };
+            const outer = rings[0] ?? [];
+            const nextProps = { ...f.properties };
+            if ('area_acres' in nextProps || 'area_ha' in nextProps || 'acreage' in nextProps) {
+              const areaAttr = areaAttributeForUnits(polygonAreaSqM(outer), settings.units);
+              delete nextProps.area_acres;
+              delete nextProps.area_ha;
+              delete nextProps.acreage;
+              nextProps[areaAttr.key] = areaAttr.value;
+            }
+            if ('perimeter_m' in nextProps || 'perimeter_ft' in nextProps) {
+              const perimAttr = distanceAttributeForUnits(polylineLengthM(outer), settings.units, 'perimeter');
+              delete nextProps.perimeter_m;
+              delete nextProps.perimeter_ft;
+              nextProps[perimAttr.key] = perimAttr.value;
+            }
+            return { ...f, geometry: { type: 'Polygon', coordinates: rings }, properties: nextProps };
           }),
         };
       })
+    );
+  };
+
+  const handleFinishVertexEdit = (layerId: string, featureId: string) => {
+    const targetLayer = layers.find((l) => l.id === layerId);
+    const feat = targetLayer?.features?.find((f) => f.id === featureId);
+    if (!feat || feat.geometry.type !== 'Point') return;
+    hydratePointElevationFromUSGS1m(
+      layerId,
+      featureId,
+      feat.geometry.coordinates as LonLat,
+      String(feat.properties.name ?? 'Point')
     );
   };
 
@@ -523,7 +732,7 @@ export default function App() {
     const targetLayer = layers.find((l) => l.id === layerId);
     const feat = targetLayer?.features?.find((f) => f.id === featureId);
     if (!feat) return;
-    const split = splitLineFeatureAtPoint(feat, clickCoord);
+    const split = splitLineFeatureAtPoint(feat, clickCoord, settings.units);
     if (!split) {
       notify('Line needs at least 3 vertices to split');
       return;
@@ -559,6 +768,61 @@ export default function App() {
     );
   };
 
+  const handleAddFeatureProperty = (
+    layerId: string,
+    key: string,
+    value: string | number,
+    targetFeatureIds?: string[]
+  ) => {
+    const cleanKey = key.trim();
+    if (!cleanKey) return;
+    const idSet = targetFeatureIds && targetFeatureIds.length > 0 ? new Set(targetFeatureIds) : null;
+    commitLayers((prev) =>
+      prev.map((l) => {
+        if (l.id !== layerId || !l.features) return l;
+        return {
+          ...l,
+          features: l.features.map((f) => {
+            if (idSet && !idSet.has(f.id)) return f;
+            return {
+              ...f,
+              properties: { ...f.properties, [cleanKey]: value },
+            };
+          }),
+        };
+      })
+    );
+    notify(
+      idSet
+        ? `Added attribute "${cleanKey}" to ${idSet.size} ${idSet.size === 1 ? 'feature' : 'features'}`
+        : `Added attribute "${cleanKey}" to layer`
+    );
+  };
+
+  const handleDeleteFeatureProperty = (
+    layerId: string,
+    key: string,
+    targetFeatureIds?: string[]
+  ) => {
+    const idSet = targetFeatureIds && targetFeatureIds.length > 0 ? new Set(targetFeatureIds) : null;
+    commitLayers((prev) =>
+      prev.map((l) => {
+        if (l.id !== layerId || !l.features) return l;
+        return {
+          ...l,
+          features: l.features.map((f) => {
+            if (idSet && !idSet.has(f.id)) return f;
+            if (!(key in f.properties)) return f;
+            const nextProps = { ...f.properties };
+            delete nextProps[key];
+            return { ...f, properties: nextProps };
+          }),
+        };
+      })
+    );
+    notify(idSet ? `Removed attribute "${key}"` : `Removed attribute column "${key}"`);
+  };
+
   // Vector Geoprocessing Suite (Buffer, Simplify, Merge, Dissolve, Clip)
   const handleVectorOp = (op: 'buffer' | 'simplify' | 'merge' | 'dissolve' | 'clip') => {
     const target =
@@ -573,10 +837,12 @@ export default function App() {
     const workingSet = selectedSubset.length > 0 ? selectedSubset : target.features;
 
     if (op === 'buffer') {
-      const buffered = workingSet.map((f) => bufferFeature(f, 150));
+      const bufferMeters = settings.units === 'imperial' ? 500 * 0.3048 : 150;
+      const bufferLabel = settings.units === 'imperial' ? '500ft' : '150m';
+      const buffered = workingSet.map((f) => bufferFeature(f, bufferMeters, settings.units));
       const newLayer: GISLayer = {
         id: `buf-${Date.now()}`,
-        name: `${target.name} (150m Buffer)`,
+        name: `${target.name} (${bufferLabel} Buffer)`,
         kind: 'vector',
         group: 'Analysis Outputs',
         visible: true,
@@ -598,7 +864,7 @@ export default function App() {
       };
       commitLayers((prev) => [newLayer, ...prev]);
       setActiveLayerId(newLayer.id);
-      notify(`Created 150m buffer layer (${buffered.length} polygons)`);
+      notify(`Created ${bufferLabel} buffer layer (${buffered.length} polygons)`);
     } else if (op === 'simplify') {
       commitLayers((prev) =>
         prev.map((l) =>
@@ -607,10 +873,12 @@ export default function App() {
             : l
         )
       );
-      notify(`Simplified vertices on "${target.name}" (Douglas-Peucker 45m)`);
+      notify(
+        `Simplified vertices on "${target.name}" (Douglas-Peucker ${settings.units === 'imperial' ? '150ft' : '45m'})`
+      );
     } else if (op === 'dissolve') {
       const groupField = target.symbology?.field;
-      const dissolved = dissolveFeatures(workingSet, groupField);
+      const dissolved = dissolveFeatures(workingSet, groupField, settings.units);
       const newLayer: GISLayer = {
         id: `dissolve-${Date.now()}`,
         name: `${target.name} (Dissolved)`,
@@ -658,7 +926,7 @@ export default function App() {
       setActiveLayerId(newLayer.id);
       notify(`Clipped ${clipped.length} features to current map extent`);
     } else if (op === 'merge') {
-      const merged = mergeFeatures(workingSet);
+      const merged = mergeFeatures(workingSet, settings.units);
       if (!merged) {
         notify('Select 2 or more LineString/Polygon features to merge.');
         return;
@@ -681,93 +949,304 @@ export default function App() {
     }
   };
 
-  // File Import handler (Vector: GeoJSON, KML, KMZ, GPX, CSV/WKT + DEM Rasters: GeoTIFF, ASC, DEM, XYZ)
+  // Unified Local File Importer (Vector, DEM, MBTiles, and JPG/PNG + JGW/PGW/WLD World Files)
+  const importLocalFiles = useCallback(
+    async (files: File[]) => {
+      if (files.length === 0) return;
+
+      const importedLayers: GISLayer[] = [];
+      const errors: string[] = [];
+      const notices: string[] = [];
+
+      const demExts = new Set(['tif', 'tiff', 'geotiff', 'asc', 'grd', 'dem', 'xyz', 'txt']);
+      const imageExts = new Set(['jpg', 'jpeg', 'png']);
+      const worldExts = new Set(['jgw', 'jpgw', 'jpegw', 'pgw', 'pngw', 'wld']);
+
+      const getStem = (name: string) => name.replace(/\.[^.]+$/, '').toLowerCase();
+      const getExt = (name: string) => (name.toLowerCase().split('.').pop() ?? '');
+
+      // Pass 1: Read all world files (.jgw/.jpgw/.pgw/.wld) and .prj sidecars in this batch
+      const batchWorldFiles = new Map<string, { text: string; fileName: string }>();
+      const batchPrjFiles = new Map<string, string>();
+      const imageFiles: File[] = [];
+      const otherFiles: File[] = [];
+
+      for (const file of files) {
+        const ext = getExt(file.name);
+        if (worldExts.has(ext)) {
+          try {
+            const text = await file.text();
+            batchWorldFiles.set(getStem(file.name), { text, fileName: file.name });
+          } catch (err) {
+            errors.push(`${file.name}: ${err instanceof Error ? err.message : 'Failed to read world file'}`);
+          }
+        } else if (ext === 'prj') {
+          try {
+            batchPrjFiles.set(getStem(file.name), await file.text());
+          } catch {
+            // Ignore unreadable .prj
+          }
+        } else if (imageExts.has(ext)) {
+          imageFiles.push(file);
+        } else {
+          otherFiles.push(file);
+        }
+      }
+
+      const consumedWorldStems = new Set<string>();
+      const consumedPrjStems = new Set<string>();
+
+      // Pass 2: Load JPG/JPEG/PNG files paired with matching JGW/PGW/WLD (+ optional PRJ)
+      for (const imgFile of imageFiles) {
+        const stem = getStem(imgFile.name);
+        let wfEntry = batchWorldFiles.get(stem) ?? pendingWorldFilesRef.current.get(stem) ?? null;
+        // Convenience fallback: if user selected exactly 1 image and 1 world file with slightly different names, pair them!
+        if (!wfEntry && imageFiles.length === 1 && batchWorldFiles.size === 1) {
+          const [onlyStem, onlyWf] = Array.from(batchWorldFiles.entries())[0];
+          wfEntry = onlyWf;
+          consumedWorldStems.add(onlyStem);
+        } else if (batchWorldFiles.has(stem)) {
+          consumedWorldStems.add(stem);
+        } else if (pendingWorldFilesRef.current.has(stem)) {
+          pendingWorldFilesRef.current.delete(stem);
+        }
+
+        let prjText = batchPrjFiles.get(stem) ?? pendingPrjFilesRef.current.get(stem) ?? null;
+        if (!prjText && imageFiles.length === 1 && batchPrjFiles.size === 1) {
+          const [onlyStem, onlyPrj] = Array.from(batchPrjFiles.entries())[0];
+          prjText = onlyPrj;
+          consumedPrjStems.add(onlyStem);
+        } else if (batchPrjFiles.has(stem)) {
+          consumedPrjStems.add(stem);
+        } else if (pendingPrjFilesRef.current.has(stem)) {
+          pendingPrjFilesRef.current.delete(stem);
+        }
+
+        try {
+          const imgLayer = await loadGeoreferencedImageLayer(
+            imgFile,
+            wfEntry?.text ?? null,
+            wfEntry?.fileName ?? null,
+            prjText,
+            settings.defaultCrs,
+            currentViewBBox
+          );
+          importedLayers.push(imgLayer);
+          if (!wfEntry) {
+            notices.push(
+              `Imported "${imgFile.name}" without a .jgw world file (placed in view). Import its matching .jgw anytime to georeference it.`
+            );
+          }
+        } catch (err) {
+          errors.push(`${imgFile.name}: ${err instanceof Error ? err.message : 'Failed to load image'}`);
+        }
+      }
+
+      // Pass 3: Handle standalone .jgw/.pgw/.wld files (either pair to an existing image layer or queue for next import)
+      const updatedExistingBBoxes: BBox[] = [];
+      for (const [stem, wfEntry] of batchWorldFiles.entries()) {
+        if (consumedWorldStems.has(stem)) continue;
+        const prjText = batchPrjFiles.get(stem) ?? pendingPrjFilesRef.current.get(stem) ?? null;
+        if (batchPrjFiles.has(stem)) consumedPrjStems.add(stem);
+
+        const matchingExisting =
+          layers.find(
+            (l) => l.georeferencedImage && getStem(l.georeferencedImage.sourceFileName) === stem
+          ) ??
+          (() => {
+            const unrefImages = layers.filter(
+              (l) => l.georeferencedImage && !l.georeferencedImage.georeferenced
+            );
+            return unrefImages.length === 1 ? unrefImages[0] : undefined;
+          })();
+
+        if (matchingExisting) {
+          try {
+            const updated = applyWorldFileToImageLayer(
+              matchingExisting,
+              wfEntry.text,
+              wfEntry.fileName,
+              prjText,
+              settings.defaultCrs,
+              currentViewBBox
+            );
+            commitLayers((prev) => prev.map((l) => (l.id === matchingExisting.id ? updated : l)));
+            setActiveLayerId(updated.id);
+            if (updated.bounds) updatedExistingBBoxes.push(updated.bounds);
+            notices.push(
+              `Applied "${wfEntry.fileName}" to "${matchingExisting.name}" (${updated.crs})`
+            );
+          } catch (err) {
+            errors.push(`${wfEntry.fileName}: ${err instanceof Error ? err.message : 'Invalid world file'}`);
+          }
+        } else {
+          pendingWorldFilesRef.current.set(stem, wfEntry);
+          if (prjText) pendingPrjFilesRef.current.set(stem, prjText);
+          notices.push(
+            `Saved world file "${wfEntry.fileName}" — now import the matching .jpg/.png image to place it on the map`
+          );
+        }
+      }
+
+      // Queue any remaining standalone .prj files
+      for (const [stem, prjText] of batchPrjFiles.entries()) {
+        if (!consumedPrjStems.has(stem)) {
+          pendingPrjFilesRef.current.set(stem, prjText);
+        }
+      }
+
+      // Pass 4: Load MBTiles, DEM rasters, and Vector files
+      for (const file of otherFiles) {
+        try {
+          const ext = getExt(file.name);
+          if (ext === 'mbtiles') {
+            const mbLayer = await importMBTilesFile(file);
+            importedLayers.push(mbLayer);
+          } else if (demExts.has(ext)) {
+            const grid = await parseDEMFile(file, 'auto', currentViewBBox);
+            const cleanName = file.name.replace(/\.[^.]+$/, '');
+            importedLayers.push(
+              createDEMLayerFromGrid(cleanName, `${ext.toUpperCase()} DEM`, grid, 'hypsometric', 'Imported DEMs')
+            );
+          } else {
+            const layer = ext === 'kmz'
+              ? await parseImportedKMZFile(file.name, await file.arrayBuffer(), settings.units)
+              : parseImportedVectorFile(file.name, await file.text(), settings.units);
+            importedLayers.push(layer);
+          }
+        } catch (err) {
+          errors.push(`${file.name}: ${err instanceof Error ? err.message : 'Unsupported syntax'}`);
+        }
+      }
+
+      if (importedLayers.length > 0) {
+        commitLayers((prev) => [...importedLayers, ...prev]);
+        const first = importedLayers[0];
+        setActiveLayerId(first.id);
+
+        // Zoom cleanly to newly imported georeferenced layer (MBTiles, JPG+JGW, GeoTIFF DEM, or Vector)
+        const zoomTargetLayer =
+          importedLayers.find((l) => l.mbtiles?.bounds) ??
+          importedLayers.find((l) => l.georeferencedImage?.georeferenced && l.bounds) ??
+          importedLayers.find((l) => l.elevationGrid?.georeferenced && l.bounds);
+
+        if (zoomTargetLayer?.bounds) {
+          fitToBBox(zoomTargetLayer.bounds);
+        }
+
+        if (importedLayers.length === 1) {
+          if (first.mbtiles) {
+            notify(
+              `Imported MBTiles "${first.name}" (${first.mbtiles.tileCount.toLocaleString()} ${first.mbtiles.format} tiles, z${first.mbtiles.minZoom}–z${first.mbtiles.maxZoom})`
+            );
+          } else if (first.georeferencedImage) {
+            const gi = first.georeferencedImage;
+            notify(
+              gi.georeferenced
+                ? `Imported georeferenced "${first.name}" (${gi.width}×${gi.height}px, ${first.format}, ${first.crs})`
+                : notices[0] || `Imported "${first.name}" (${gi.width}×${gi.height}px)`
+            );
+          } else if (first.elevationGrid) {
+            notify(
+              `Imported DEM "${first.name}" (${first.elevationGrid.cols}×${first.elevationGrid.rows} cells, ${first.format})`
+            );
+          } else {
+            const fieldSet = new Set<string>();
+            (first.features ?? []).forEach((f) => {
+              Object.keys(f.properties).forEach((k) => fieldSet.add(k));
+            });
+            const featCount = first.features?.length ?? 0;
+            const attrNote =
+              fieldSet.size > 0 ? `, ${fieldSet.size} attribute${fieldSet.size === 1 ? '' : 's'}` : '';
+            notify(
+              `Imported "${first.name}" (${featCount} feature${featCount === 1 ? '' : 's'}${attrNote}, ${first.format})`
+            );
+          }
+        } else {
+          notify(`Imported ${importedLayers.length} layers (${importedLayers.map((l) => l.name).join(', ')})`);
+        }
+      } else if (updatedExistingBBoxes.length > 0) {
+        fitToBBox(updatedExistingBBoxes[0]);
+        if (notices[0]) notify(notices[0]);
+      } else if (notices.length > 0) {
+        notify(notices[0]);
+      }
+
+      if (errors.length > 0) {
+        notify(`Import error: ${errors[0]}`);
+      }
+    },
+    [commitLayers, currentViewBBox, fitToBBox, layers, notify, settings.defaultCrs, settings.units]
+  );
+
   const handleLocalFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const files = e.target.files ? Array.from(e.target.files) : [];
     e.target.value = '';
     if (files.length === 0) return;
-
-    const importedLayers: GISLayer[] = [];
-    const errors: string[] = [];
-    const demExts = new Set(['tif', 'tiff', 'geotiff', 'asc', 'grd', 'dem', 'xyz', 'txt']);
-
-    for (const file of files) {
-      try {
-        const lower = file.name.toLowerCase();
-        const ext = lower.split('.').pop() ?? '';
-        if (demExts.has(ext)) {
-          const grid = await parseDEMFile(file, 'auto', currentViewBBox);
-          const cleanName = file.name.replace(/\.[^.]+$/, '');
-          importedLayers.push(
-            createDEMLayerFromGrid(cleanName, `${ext.toUpperCase()} DEM`, grid, 'hypsometric', 'Imported DEMs')
-          );
-        } else {
-          const layer = lower.endsWith('.kmz')
-            ? await parseImportedKMZFile(file.name, await file.arrayBuffer())
-            : parseImportedVectorFile(file.name, await file.text());
-          importedLayers.push(layer);
-        }
-      } catch (err) {
-        errors.push(`${file.name}: ${err instanceof Error ? err.message : 'Unsupported syntax'}`);
-      }
-    }
-
-    if (importedLayers.length > 0) {
-      commitLayers((prev) => [...importedLayers, ...prev]);
-      const first = importedLayers[0];
-      setActiveLayerId(first.id);
-
-      // Zoom cleanly if georeferenced DEM(s) were imported
-      const geoDem = importedLayers.find((l) => l.elevationGrid?.georeferenced && l.bounds);
-      if (geoDem?.bounds) {
-        fitToBBox(geoDem.bounds);
-      }
-
-      if (importedLayers.length === 1) {
-        if (first.elevationGrid) {
-          notify(
-            `Imported DEM "${first.name}" (${first.elevationGrid.cols}×${first.elevationGrid.rows} cells, ${first.format})`
-          );
-        } else {
-          const fieldSet = new Set<string>();
-          (first.features ?? []).forEach((f) => {
-            Object.keys(f.properties).forEach((k) => fieldSet.add(k));
-          });
-          const featCount = first.features?.length ?? 0;
-          const attrNote =
-            fieldSet.size > 0 ? `, ${fieldSet.size} attribute${fieldSet.size === 1 ? '' : 's'}` : '';
-          notify(
-            `Imported "${first.name}" (${featCount} feature${featCount === 1 ? '' : 's'}${attrNote}, ${first.format})`
-          );
-        }
-      } else {
-        notify(`Imported ${importedLayers.length} layers (${importedLayers.map((l) => l.name).join(', ')})`);
-      }
-    }
-
-    if (errors.length > 0) {
-      notify(`Import error: ${errors[0]}`);
-    }
+    await importLocalFiles(files);
   };
 
   // Save/Open TopoPress Project JSON
-  const handleSaveProjectFile = () => {
-    const payload = {
-      app: 'TopoPress GIS',
-      version: '1.0',
-      projectName,
-      crs: settings.defaultCrs,
-      center,
-      zoom,
-      layers,
-      bookmarks,
-    };
-    triggerBrowserDownload(
-      new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' }),
-      `${projectName.toLowerCase().replace(/[^a-z0-9]+/g, '-')}.topopress-project.json`
-    );
-    notify('Saved TopoPress project file');
-  };
+  const projectSlugFromName = (name: string): string =>
+    name
+      .trim()
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, '-')
+      .replace(/^-+|-+$/g, '') || 'topopress-project';
+
+  const performSaveProjectFile = useCallback(
+    (nameToSave: string) => {
+      const cleanName = nameToSave.trim() || 'Untitled Project';
+      const filename = `${projectSlugFromName(cleanName)}.topopress-project.json`;
+      const payload = {
+        app: 'TopoPress GIS',
+        version: '1.0',
+        projectName: cleanName,
+        crs: settings.defaultCrs,
+        center,
+        zoom,
+        layers,
+        bookmarks,
+      };
+      setProjectName(cleanName);
+      if (cleanName.toLowerCase() !== 'untitled project') {
+        setProjectHasCustomName(true);
+      }
+      triggerBrowserDownload(
+        new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' }),
+        filename
+      );
+      notify(`Saved project "${cleanName}" (${filename})`);
+    },
+    [bookmarks, center, layers, notify, settings.defaultCrs, zoom]
+  );
+
+  const handleSaveProjectClick = useCallback(
+    (forcePrompt = false) => {
+      const isUntitled =
+        !projectHasCustomName || projectName.trim().toLowerCase() === 'untitled project';
+      if (forcePrompt || isUntitled) {
+        setSaveProjectNameDraft(
+          projectName.trim().toLowerCase() === 'untitled project' ? '' : projectName
+        );
+        setShowSaveProjectModal(true);
+        return;
+      }
+      performSaveProjectFile(projectName);
+    },
+    [performSaveProjectFile, projectHasCustomName, projectName]
+  );
+
+  const handleRenameProject = useCallback(
+    (nextName: string) => {
+      const clean = nextName.trim();
+      if (!clean) return;
+      setProjectName(clean);
+      setProjectHasCustomName(clean.toLowerCase() !== 'untitled project');
+      notify(`Renamed project to "${clean}"`);
+    },
+    [notify]
+  );
 
   const handleOpenProjectFile = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -779,7 +1258,12 @@ export default function App() {
         if (Array.isArray(data.layers)) {
           setLayers(data.layers);
           setActiveLayerId(data.layers[0]?.id ?? null);
-          if (data.projectName) setProjectName(data.projectName);
+          if (data.projectName) {
+            setProjectName(data.projectName);
+            setProjectHasCustomName(
+              String(data.projectName).trim().toLowerCase() !== 'untitled project'
+            );
+          }
           if (Array.isArray(data.center)) setCenter(data.center);
           if (typeof data.zoom === 'number') setZoom(data.zoom);
           if (Array.isArray(data.bookmarks)) setBookmarks(data.bookmarks);
@@ -820,16 +1304,24 @@ export default function App() {
           `${slug}.geojson`
         );
         notify(`Exported "${layer.name}" as GeoJSON (${fc.features.length} features)`);
+      } else if (format === 'gpkg') {
+        try {
+          const res = await exportLayersToGeoPackageBlob([layer], layer.name);
+          triggerBrowserDownload(res.blob, `${slug}.gpkg`);
+          notify(`Exported "${layer.name}" as OGC GeoPackage (${res.featureCount} features)`);
+        } catch (err) {
+          notify(`GeoPackage export failed: ${err instanceof Error ? err.message : 'Unknown error'}`);
+        }
       } else if (format === 'kml') {
-        const kml = layersToKML([layer], layer.name);
+        const kml = exportMergedLayersToKML([layer], layer.name);
         triggerBrowserDownload(
           new Blob([kml], { type: 'application/vnd.google-earth.kml+xml' }),
           `${slug}.kml`
         );
         notify(`Exported "${layer.name}" as KML`);
       } else if (format === 'kmz') {
-        const blob = await exportKMZBlob([layer], layer.name);
-        triggerBrowserDownload(blob, `${slug}.kmz`);
+        const res = await exportMergedLayersToKMZBlob([layer], layer.name);
+        triggerBrowserDownload(res.blob, `${slug}.kmz`);
         notify(`Exported "${layer.name}" as KMZ`);
       } else if (format === 'csv-wkt') {
         const csv = layerToCSVWKT(layer);
@@ -853,12 +1345,88 @@ export default function App() {
     [layers, notify, settings.units]
   );
 
+  // Combined multi-layer vector export (supports mixed Points/Lines/Polygons + merged attribute tables)
+  const handleExportMultipleLayers = useCallback(
+    async (ids: string[], format: 'kmz' | 'gpkg' | 'kml' | 'geojson' | 'csv-wkt' | 'dialog') => {
+      if (format === 'dialog') {
+        setExportReturnFormat('gpkg');
+        setExportModalTab('formats');
+        return;
+      }
+      const idSet = new Set(ids);
+      const targetLayers = layers.filter(
+        (l) => idSet.has(l.id) && l.kind === 'vector' && (l.features?.length ?? 0) > 0
+      );
+      if (targetLayers.length === 0) {
+        notify('Select at least one vector layer with features to export.');
+        return;
+      }
+
+      const baseName =
+        projectName.trim().toLowerCase() !== 'untitled project'
+          ? `${projectName} Combined`
+          : `Combined_${targetLayers.length}_Layers`;
+      const slug =
+        baseName.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') ||
+        'combined-layers';
+
+      try {
+        if (format === 'kmz') {
+          const res = await exportMergedLayersToKMZBlob(targetLayers, baseName);
+          triggerBrowserDownload(res.blob, `${slug}.kmz`);
+          notify(
+            `Exported ${res.layerCount} layers (${res.featureCount} features · ${res.geometryTypes.join(' + ')} · ${res.fieldCount} merged fields) to ${slug}.kmz`
+          );
+        } else if (format === 'gpkg') {
+          const res = await exportLayersToGeoPackageBlob(targetLayers, baseName);
+          triggerBrowserDownload(res.blob, `${slug}.gpkg`);
+          notify(
+            `Exported ${res.layerCount} layers (${res.featureCount} features · ${res.geometryTypes.join(' + ')} · ${res.fieldCount} merged columns) to ${slug}.gpkg`
+          );
+        } else if (format === 'kml') {
+          const kml = exportMergedLayersToKML(targetLayers, baseName);
+          triggerBrowserDownload(
+            new Blob([kml], { type: 'application/vnd.google-earth.kml+xml' }),
+            `${slug}.kml`
+          );
+          notify(`Exported ${targetLayers.length} combined vector layers to ${slug}.kml`);
+        } else if (format === 'geojson') {
+          const res = exportMergedLayersToGeoJSON(targetLayers, baseName, settings.defaultCrs);
+          triggerBrowserDownload(
+            new Blob([JSON.stringify(res.geojson, null, 2)], { type: 'application/geo+json' }),
+            `${slug}.geojson`
+          );
+          notify(
+            `Exported ${res.layerCount} layers (${res.featureCount} features · ${res.fieldCount} merged fields) to ${slug}.geojson`
+          );
+        } else if (format === 'csv-wkt') {
+          const res = exportMergedLayersToCSVWKT(targetLayers);
+          triggerBrowserDownload(
+            new Blob([res.csv], { type: 'text/csv;charset=utf-8' }),
+            `${slug}.csv`
+          );
+          notify(
+            `Exported ${res.layerCount} layers (${res.featureCount} features · ${res.fieldCount} merged columns) to ${slug}.csv`
+          );
+        }
+      } catch (err) {
+        notify(`Combined export failed: ${err instanceof Error ? err.message : 'Unknown error'}`);
+      }
+    },
+    [layers, notify, projectName, settings.defaultCrs]
+  );
+
   // Save Terrain Profile stations (Start, Placed Points, End) as a permanent Point vector layer
   const handleSaveProfilePointsAsLayer = useCallback(() => {
     if (profileSamples.length < 2) return;
     const first = profileSamples[0];
     const last = profileSamples[profileSamples.length - 1];
     const sorted = [...profilePoints].sort((a, b) => a.distanceM - b.distanceM);
+
+    const firstDist = distanceAttributeForUnits(0, settings.units, 'distance');
+    const firstElev = elevationAttributeForUnits(first.elevationM, settings.units);
+    const lastDist = distanceAttributeForUnits(last.distanceM, settings.units, 'distance');
+    const lastElev = elevationAttributeForUnits(last.elevationM, settings.units);
 
     const features: GeoFeature[] = [
       {
@@ -867,28 +1435,32 @@ export default function App() {
         properties: {
           station: 'A (Start)',
           name: 'Profile Start',
-          distance_m: 0,
-          elevation_m: Number(first.elevationM.toFixed(2)),
+          [firstDist.key]: firstDist.value,
+          [firstElev.key]: firstElev.value,
         },
       },
-      ...sorted.map((pt, idx) => ({
-        id: `prof-pt-${idx}-${Date.now()}`,
-        geometry: { type: 'Point' as const, coordinates: [pt.lon, pt.lat] as LonLat },
-        properties: {
-          station: `P${idx + 1}`,
-          name: pt.name || `Point ${idx + 1}`,
-          distance_m: Number(pt.distanceM.toFixed(1)),
-          elevation_m: Number(pt.elevationM.toFixed(2)),
-        },
-      })),
+      ...sorted.map((pt, idx) => {
+        const ptDist = distanceAttributeForUnits(pt.distanceM, settings.units, 'distance');
+        const ptElev = elevationAttributeForUnits(pt.elevationM, settings.units);
+        return {
+          id: `prof-pt-${idx}-${Date.now()}`,
+          geometry: { type: 'Point' as const, coordinates: [pt.lon, pt.lat] as LonLat },
+          properties: {
+            station: `P${idx + 1}`,
+            name: pt.name || `Point ${idx + 1}`,
+            [ptDist.key]: ptDist.value,
+            [ptElev.key]: ptElev.value,
+          },
+        };
+      }),
       {
         id: `prof-end-${Date.now()}`,
         geometry: { type: 'Point', coordinates: [last.lon, last.lat] },
         properties: {
           station: 'B (End)',
           name: 'Profile End',
-          distance_m: Number(last.distanceM.toFixed(1)),
-          elevation_m: Number(last.elevationM.toFixed(2)),
+          [lastDist.key]: lastDist.value,
+          [lastElev.key]: lastElev.value,
         },
       },
     ];
@@ -920,7 +1492,7 @@ export default function App() {
     commitLayers((prev) => [newLayer, ...prev]);
     setActiveLayerId(newLayer.id);
     notify(`Saved ${features.length} profile points to layer "${newLayer.name}"`);
-  }, [profileSamples, profilePoints, settings.defaultCrs, commitLayers, notify]);
+  }, [profileSamples, profilePoints, settings.defaultCrs, settings.units, commitLayers, notify]);
 
   const handleClearProfile = useCallback(() => {
     profileAbortRef.current?.abort();
@@ -941,6 +1513,13 @@ export default function App() {
 
       if (e.key === 'Escape') {
         setShowIdentifyPopup(false);
+        setShowSaveProjectModal(false);
+        return;
+      }
+
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
+        e.preventDefault();
+        handleSaveProjectClick(e.shiftKey);
         return;
       }
 
@@ -979,7 +1558,7 @@ export default function App() {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [settings.shortcuts, handleUndo, handleRedo]);
+  }, [settings.shortcuts, handleUndo, handleRedo, handleSaveProjectClick]);
 
   // Windows-style 11-Menu GIS Menu Bar
   const menus: MenuGroupSpec[] = [
@@ -991,12 +1570,22 @@ export default function App() {
           id: 'new-empty',
           label: 'New Empty Project',
           onClick: () => {
+            releaseAllLocalMBTilesArchives();
+            layers.forEach((l) => {
+              if (l.georeferencedImage?.imageUrl) {
+                URL.revokeObjectURL(l.georeferencedImage.imageUrl);
+              }
+            });
+            pendingWorldFilesRef.current.clear();
+            pendingPrjFilesRef.current.clear();
             setProjectName('Untitled Project');
+            setProjectHasCustomName(false);
             setLayers([]);
             setBookmarks([]);
             setUndoStack([]);
             setRedoStack([]);
             setActiveLayerId(null);
+            setSelectedLayerIds(new Set());
             setAttributeLayerId(null);
             setActiveBookmark(null);
             setProfileLine(null);
@@ -1009,9 +1598,10 @@ export default function App() {
           },
         },
         { id: 'open-proj', label: 'Open Project (.json)...', onClick: () => projectInputRef.current?.click() },
-        { id: 'save-proj', label: 'Save Project (.json)', shortcut: 'Ctrl+S', onClick: handleSaveProjectFile },
+        { id: 'save-proj', label: 'Save Project (.json)...', shortcut: 'Ctrl+S', onClick: () => handleSaveProjectClick(false) },
+        { id: 'save-proj-as', label: 'Save Project As...', shortcut: 'Ctrl+Shift+S', onClick: () => handleSaveProjectClick(true) },
         { id: 'div-f1', label: '', divider: true },
-        { id: 'import-file', label: 'Import Vector / Raster File...', onClick: () => fileInputRef.current?.click() },
+        { id: 'import-file', label: 'Import Vector / Raster / MBTiles / JPG+JGW...', onClick: () => fileInputRef.current?.click() },
         { id: 'print-layout', label: 'Quick Map Layout / Print Composer...', shortcut: 'Ctrl+P', onClick: () => setShowPrintModal(true) },
         { id: 'save-web', label: 'Save Project for Web (Dropbox)...', onClick: () => setExportModalTab('web') },
       ],
@@ -1080,7 +1670,7 @@ export default function App() {
       label: 'Layer',
       items: [
         { id: 'add-online', label: 'Add Online Layer (USGS / 3DEP / NAIP / WMS)...', onClick: () => setShowOnlineModal(true) },
-        { id: 'add-local', label: 'Add Vector Layer from File...', onClick: () => fileInputRef.current?.click() },
+        { id: 'add-local', label: 'Add Layer from File (Vector / DEM / MBTiles / JPG+JGW)...', onClick: () => fileInputRef.current?.click() },
         {
           id: 'new-scratch',
           label: 'New Scratch Polygon Layer',
@@ -1131,7 +1721,11 @@ export default function App() {
         { id: 'v-line', label: 'Digitize LineString', shortcut: 'E', onClick: () => setActiveTool('draw-line') },
         { id: 'v-poly', label: 'Digitize Polygon', shortcut: 'G', onClick: () => setActiveTool('draw-polygon') },
         { id: 'div-vec1', label: '', divider: true },
-        { id: 'v-buf', label: 'Buffer Active Layer (+150m)', onClick: () => handleVectorOp('buffer') },
+        {
+          id: 'v-buf',
+          label: `Buffer Active Layer (${settings.units === 'imperial' ? '+500ft' : '+150m'})`,
+          onClick: () => handleVectorOp('buffer'),
+        },
         { id: 'v-clip', label: 'Clip to Current View Extent', onClick: () => handleVectorOp('clip') },
         { id: 'v-diss', label: 'Dissolve by Attribute', onClick: () => handleVectorOp('dissolve') },
         { id: 'v-simp', label: 'Simplify Geometry (Douglas-Peucker)', onClick: () => handleVectorOp('simplify') },
@@ -1143,12 +1737,18 @@ export default function App() {
       label: 'Raster',
       items: [
         {
+          id: 'r-calculator',
+          label: 'Raster Calculator...',
+          onClick: () => setShowRasterCalcModal(true),
+        },
+        { id: 'div-r0', label: '', divider: true },
+        {
           id: 'r-hillshade',
           label: 'Apply Hillshade Shader',
           onClick: () => {
             const dem =
-              (activeLayer?.kind === 'raster' ? activeLayer : null) ??
-              layers.find((l) => l.kind === 'raster');
+              (activeLayer?.kind === 'raster' && activeLayer.rasterShader ? activeLayer : null) ??
+              layers.find((l) => l.kind === 'raster' && Boolean(l.rasterShader));
             if (dem?.rasterShader) {
               handleUpdateLayer(dem.id, { rasterShader: { ...dem.rasterShader, mode: 'hillshade' } });
               setActiveLayerId(dem.id);
@@ -1163,8 +1763,8 @@ export default function App() {
           label: 'Apply Hypsometric Relief Tint',
           onClick: () => {
             const dem =
-              (activeLayer?.kind === 'raster' ? activeLayer : null) ??
-              layers.find((l) => l.kind === 'raster');
+              (activeLayer?.kind === 'raster' && activeLayer.rasterShader ? activeLayer : null) ??
+              layers.find((l) => l.kind === 'raster' && Boolean(l.rasterShader));
             if (dem?.rasterShader) {
               handleUpdateLayer(dem.id, { rasterShader: { ...dem.rasterShader, mode: 'hypsometric' } });
               setActiveLayerId(dem.id);
@@ -1179,8 +1779,8 @@ export default function App() {
           label: 'Compute Slope Gradient (Degrees)',
           onClick: () => {
             const dem =
-              (activeLayer?.kind === 'raster' ? activeLayer : null) ??
-              layers.find((l) => l.kind === 'raster');
+              (activeLayer?.kind === 'raster' && activeLayer.rasterShader ? activeLayer : null) ??
+              layers.find((l) => l.kind === 'raster' && Boolean(l.rasterShader));
             if (dem?.rasterShader) {
               handleUpdateLayer(dem.id, { rasterShader: { ...dem.rasterShader, mode: 'slope' } });
               setActiveLayerId(dem.id);
@@ -1195,8 +1795,8 @@ export default function App() {
           label: 'Compute Aspect Compass Orientation',
           onClick: () => {
             const dem =
-              (activeLayer?.kind === 'raster' ? activeLayer : null) ??
-              layers.find((l) => l.kind === 'raster');
+              (activeLayer?.kind === 'raster' && activeLayer.rasterShader ? activeLayer : null) ??
+              layers.find((l) => l.kind === 'raster' && Boolean(l.rasterShader));
             if (dem?.rasterShader) {
               handleUpdateLayer(dem.id, { rasterShader: { ...dem.rasterShader, mode: 'aspect' } });
               setActiveLayerId(dem.id);
@@ -1304,12 +1904,12 @@ export default function App() {
 
   return (
     <div className="h-screen w-screen flex flex-col overflow-hidden bg-slate-100 dark:bg-[#0c1015] text-slate-900 dark:text-slate-100">
-      {/* Hidden native file inputs for local vector, DEM & project imports */}
+      {/* Hidden native file inputs for local vector, DEM, MBTiles, JPG+JGW & project imports */}
       <input
         ref={fileInputRef}
         type="file"
         multiple
-        accept=".geojson,.json,.kml,.kmz,.gpx,.csv,.tsv,.tif,.tiff,.geotiff,.asc,.grd,.dem,.xyz,.txt"
+        accept=".geojson,.json,.kml,.kmz,.gpx,.csv,.tsv,.tif,.tiff,.geotiff,.asc,.grd,.dem,.xyz,.txt,.mbtiles,.jpg,.jpeg,.jgw,.jpgw,.jpegw,.png,.pgw,.pngw,.wld,.prj"
         onChange={handleLocalFileChange}
         className="hidden"
       />
@@ -1324,6 +1924,7 @@ export default function App() {
       {/* 1. Windows-Style Desktop Menu Bar */}
       <MenuBar
         projectName={projectName}
+        onRenameProject={handleRenameProject}
         theme={settings.theme}
         onToggleTheme={() =>
           setSettings((s) => ({ ...s, theme: s.theme === 'dark' ? 'light' : 'dark' }))
@@ -1370,7 +1971,9 @@ export default function App() {
               width={settings.docks.leftLayersWidth}
               layers={layers}
               activeLayerId={activeLayerId}
-              onSelectLayer={setActiveLayerId}
+              selectedLayerIds={selectedLayerIds}
+              onSelectLayer={handleSelectLayer}
+              onClearLayerSelection={handleClearLayerSelection}
               onToggleVisibility={handleToggleVisibility}
               onUpdateLayer={handleUpdateLayer}
               onReorderLayers={handleReorderLayers}
@@ -1381,6 +1984,7 @@ export default function App() {
                 setPropertiesLayerId(id);
               }}
               onExportLayer={handleExportSingleLayer}
+              onExportMultipleLayers={handleExportMultipleLayers}
               onOpenAttributeTable={(id) => {
                 setAttributeLayerId(id);
                 setActiveLayerId(id);
@@ -1426,8 +2030,41 @@ export default function App() {
           </div>
         )}
 
-        {/* Center Viewport + Bottom Attribute Dock */}
-        <main className="flex-1 flex flex-col min-w-0 min-h-0 overflow-hidden">
+        {/* Center Viewport + Bottom Attribute Dock (Supports Drag-and-Drop of MBTiles, JPG+JGW, DEMs, Vectors) */}
+        <main
+          className="flex-1 flex flex-col min-w-0 min-h-0 overflow-hidden relative"
+          onDragOver={(e) => {
+            if (e.dataTransfer.types.includes('Files')) {
+              e.preventDefault();
+              e.dataTransfer.dropEffect = 'copy';
+              if (!isWorkspaceFileDrag) setIsWorkspaceFileDrag(true);
+            }
+          }}
+          onDragLeave={(e) => {
+            if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+              setIsWorkspaceFileDrag(false);
+            }
+          }}
+          onDrop={(e) => {
+            if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
+              e.preventDefault();
+              setIsWorkspaceFileDrag(false);
+              void importLocalFiles(Array.from(e.dataTransfer.files));
+            }
+          }}
+        >
+          {isWorkspaceFileDrag && (
+            <div className="pointer-events-none absolute inset-0 z-40 flex items-center justify-center bg-slate-950/75 backdrop-blur-[2px] border-2 border-dashed border-emerald-400 m-2 rounded-lg">
+              <div className="rounded-md bg-slate-900/95 border border-emerald-500/60 px-6 py-4 text-center shadow-2xl">
+                <div className="text-sm font-semibold text-emerald-300">
+                  Drop GIS Files to Import
+                </div>
+                <div className="mt-1 text-xs text-slate-300">
+                  MBTiles (.mbtiles) · Georeferenced Imagery (.jpg + .jgw, .png + .pgw, .prj) · DEMs (.tif, .asc) · Vectors (.geojson, .kml, .kmz, .gpx)
+                </div>
+              </div>
+            </div>
+          )}
           <div className="flex-1 flex min-h-0 relative overflow-hidden">
             {/* 2D Map Viewport */}
             {(viewportMode === '2d' || viewportMode === 'split') && (
@@ -1487,6 +2124,7 @@ export default function App() {
                   }}
                   onAddFeature={handleAddFeature}
                   onUpdateFeatureVertex={handleUpdateFeatureVertex}
+                  onFinishVertexEdit={handleFinishVertexEdit}
                   onSplitLineAt={handleSplitLineAt}
                   onProfileLineComplete={(start, end) => {
                     profileAbortRef.current?.abort();
@@ -1533,6 +2171,7 @@ export default function App() {
             {(viewportMode === '3d' || viewportMode === 'split') && (
               <div className={`${viewportMode === 'split' ? 'w-1/2' : 'w-full'} h-full relative`}>
                 <TerrainViewport3D
+                  projectName={projectName}
                   layers={layers}
                   center={center}
                   zoom={zoom}
@@ -1550,6 +2189,7 @@ export default function App() {
                     setCenter(bm.center);
                     setZoom(bm.zoom);
                   }}
+                  onNotify={notify}
                 />
               </div>
             )}
@@ -1572,9 +2212,12 @@ export default function App() {
           {settings.docks.bottomAttributes && (
             <AttributeTableDock
               layer={attributeLayer}
+              units={settings.units}
               selectedFeatureIds={selectedFeatureIds}
               onSelectFeature={(id) => setSelectedFeatureIds(new Set([id]))}
               onUpdateFeatureProperty={handleUpdateFeatureProperty}
+              onAddFeatureProperty={handleAddFeatureProperty}
+              onDeleteFeatureProperty={handleDeleteFeatureProperty}
               onClose={() =>
                 setSettings((s) => ({ ...s, docks: { ...s.docks, bottomAttributes: false } }))
               }
@@ -1625,6 +2268,9 @@ export default function App() {
                 }
                 setSettings((s) => ({ ...s, docks: { ...s.docks, bottomAttributes: true } }));
               }}
+              onUpdateFeatureProperty={handleUpdateFeatureProperty}
+              onAddFeatureProperty={handleAddFeatureProperty}
+              onDeleteFeatureProperty={handleDeleteFeatureProperty}
               onVectorOp={handleVectorOp}
               onToggleOffline={() => setSettings((s) => ({ ...s, offlineMode: !s.offlineMode }))}
               onCollapse={() =>
@@ -1733,6 +2379,9 @@ export default function App() {
           feature={selectedFeatureInfo.feature}
           units={settings.units}
           crs={settings.defaultCrs}
+          onUpdateFeatureProperty={handleUpdateFeatureProperty}
+          onAddFeatureProperty={handleAddFeatureProperty}
+          onDeleteFeatureProperty={handleDeleteFeatureProperty}
           onOpenAttributeTable={() => {
             setAttributeLayerId(selectedFeatureInfo.layer.id);
             setActiveLayerId(selectedFeatureInfo.layer.id);
@@ -1833,6 +2482,41 @@ export default function App() {
         />
       )}
 
+      {showRasterCalcModal && (
+        <RasterCalculatorModal
+          layers={layers}
+          selectedFeatureIds={selectedFeatureIds}
+          currentViewBBox={currentViewBBox}
+          units={settings.units}
+          offlineMode={settings.offlineMode}
+          initialCropMaskId={pendingCropMaskId}
+          persistedSession={rasterCalcSession}
+          onPersistSession={setRasterCalcSession}
+          onRequestDrawCropPolygon={() => {
+            setShowRasterCalcModal(false);
+            setCropDrawReturnTo('raster-calc');
+            setViewportMode((m) => (m === '3d' ? '2d' : m));
+            setActiveTool('draw-polygon');
+            notify(
+              'Click vertices on the 2D map to draw your Raster Calculator crop polygon, then double-click to finish'
+            );
+          }}
+          onAddLayers={(newLayers, zoomToBBox, toastMsg) => {
+            if (newLayers.length === 0) return;
+            commitLayers((prev) => [...newLayers, ...prev]);
+            setActiveLayerId(newLayers[0].id);
+            if (zoomToBBox) {
+              fitToBBox(zoomToBBox);
+            }
+            if (toastMsg) notify(toastMsg);
+          }}
+          onClose={() => {
+            setShowRasterCalcModal(false);
+            setPendingCropMaskId(null);
+          }}
+        />
+      )}
+
       {showOnlineModal && (
         <OnlineLayersModal
           onAddLayer={(layer) => {
@@ -1861,6 +2545,7 @@ export default function App() {
         <ExportDialogModal
           projectName={projectName}
           layers={layers}
+          selectedLayerIds={selectedLayerIds}
           selectedFeatureIds={selectedFeatureIds}
           center={center}
           zoom={zoom}
@@ -1914,6 +2599,83 @@ export default function App() {
           initialManifest={webViewerManifest}
           onClose={() => setWebViewerManifest(null)}
         />
+      )}
+
+      {showSaveProjectModal && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4"
+          onMouseDown={(e) => {
+            if (e.target === e.currentTarget) setShowSaveProjectModal(false);
+          }}
+        >
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              const finalName = saveProjectNameDraft.trim() || projectName;
+              setShowSaveProjectModal(false);
+              performSaveProjectFile(finalName);
+            }}
+            className="w-full max-w-md rounded-md bg-white dark:bg-[#151c27] border border-slate-300 dark:border-slate-700 p-5 space-y-4 text-xs shadow-2xl"
+          >
+            <div>
+              <h2 className="text-sm font-bold text-slate-900 dark:text-slate-100">
+                Save TopoPress Project
+              </h2>
+              <p className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400">
+                Name your project before downloading the project file.
+              </p>
+            </div>
+
+            <div className="space-y-1.5">
+              <label
+                htmlFor="save-project-name-input"
+                className="block text-[11px] font-semibold text-slate-700 dark:text-slate-200"
+              >
+                Project Name
+              </label>
+              <input
+                id="save-project-name-input"
+                type="text"
+                autoFocus
+                value={saveProjectNameDraft}
+                onChange={(e) => setSaveProjectNameDraft(e.target.value)}
+                onFocus={(e) => e.currentTarget.select()}
+                onKeyDown={(e) => {
+                  if (e.key === 'Escape') setShowSaveProjectModal(false);
+                }}
+                placeholder="e.g. North Ridge Survey 2026"
+                className="w-full px-2.5 py-2 text-xs rounded bg-slate-50 dark:bg-slate-900 border border-slate-300 dark:border-slate-700 text-slate-900 dark:text-slate-100 placeholder:text-slate-400 focus:outline-none focus:border-emerald-500"
+              />
+              <div className="text-[11px] font-mono text-slate-500 dark:text-slate-400 truncate">
+                File:{' '}
+                <span className="text-emerald-700 dark:text-emerald-400">
+                  {projectSlugFromName(saveProjectNameDraft.trim() || projectName)}.topopress-project.json
+                </span>
+              </div>
+            </div>
+
+            <div className="rounded bg-slate-100 dark:bg-slate-900/80 border border-slate-200 dark:border-slate-800 px-3 py-2 text-[11px] font-mono text-slate-600 dark:text-slate-400">
+              {layers.length} {layers.length === 1 ? 'layer' : 'layers'} · {bookmarks.length}{' '}
+              {bookmarks.length === 1 ? 'bookmark' : 'bookmarks'} · {settings.defaultCrs}
+            </div>
+
+            <div className="flex items-center justify-end gap-2 pt-1">
+              <button
+                type="button"
+                onClick={() => setShowSaveProjectModal(false)}
+                className="px-3 py-1.5 rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-200 font-medium"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                className="px-4 py-1.5 rounded bg-emerald-600 hover:bg-emerald-500 text-white font-semibold"
+              >
+                Save Project
+              </button>
+            </div>
+          </form>
+        </div>
       )}
 
       {showAboutModal && (

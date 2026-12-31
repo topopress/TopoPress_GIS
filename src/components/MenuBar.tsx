@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { Moon, Sun } from 'lucide-react';
+import { Check, Moon, Pencil, Sun } from 'lucide-react';
 
 export interface MenuItemSpec {
   id: string;
@@ -19,6 +19,7 @@ export interface MenuGroupSpec {
 
 interface MenuBarProps {
   projectName: string;
+  onRenameProject: (nextName: string) => void;
   theme: 'dark' | 'light';
   onToggleTheme: () => void;
   menus: MenuGroupSpec[];
@@ -26,15 +27,40 @@ interface MenuBarProps {
 
 export const MenuBar: React.FC<MenuBarProps> = ({
   projectName,
+  onRenameProject,
   theme,
   onToggleTheme,
   menus,
 }) => {
   const [openMenuId, setOpenMenuId] = useState<string | null>(null);
   const [dropdownPos, setDropdownPos] = useState<{ left: number; top: number } | null>(null);
+  const [editingName, setEditingName] = useState(false);
+  const [nameDraft, setNameDraft] = useState(projectName);
   const barRef = useRef<HTMLDivElement>(null);
   const dropdownRef = useRef<HTMLDivElement>(null);
   const btnRefs = useRef<Record<string, HTMLButtonElement | null>>({});
+  const nameInputRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    if (!editingName) setNameDraft(projectName);
+  }, [projectName, editingName]);
+
+  const startRename = () => {
+    setNameDraft(projectName);
+    setEditingName(true);
+    setTimeout(() => {
+      nameInputRef.current?.focus();
+      nameInputRef.current?.select();
+    }, 10);
+  };
+
+  const commitRename = () => {
+    const trimmed = nameDraft.trim();
+    if (trimmed && trimmed !== projectName) {
+      onRenameProject(trimmed);
+    }
+    setEditingName(false);
+  };
 
   const openMenuAt = (menuId: string) => {
     const btn = btnRefs.current[menuId];
@@ -180,11 +206,52 @@ export const MenuBar: React.FC<MenuBarProps> = ({
         </div>
       )}
 
-      {/* Right: Current project title + Theme toggle */}
-      <div className="flex items-center gap-3 shrink-0 pl-2">
-        <span className="hidden xl:inline text-xs text-slate-500 dark:text-slate-400 truncate max-w-[240px]">
-          {projectName}
-        </span>
+      {/* Right: Editable Project Title + Theme toggle */}
+      <div className="flex items-center gap-2 shrink-0 pl-2">
+        {editingName ? (
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              commitRename();
+            }}
+            className="flex items-center gap-1"
+          >
+            <input
+              ref={nameInputRef}
+              type="text"
+              value={nameDraft}
+              onChange={(e) => setNameDraft(e.target.value)}
+              onBlur={commitRename}
+              onKeyDown={(e) => {
+                if (e.key === 'Escape') {
+                  setNameDraft(projectName);
+                  setEditingName(false);
+                }
+              }}
+              aria-label="Project name"
+              className="w-44 px-2 py-0.5 text-xs rounded bg-white dark:bg-slate-900 border border-emerald-500 text-slate-900 dark:text-slate-100 focus:outline-none"
+            />
+            <button
+              type="submit"
+              onMouseDown={(e) => e.preventDefault()}
+              title="Save project name"
+              className="p-1 rounded bg-emerald-600 text-white hover:bg-emerald-500"
+            >
+              <Check className="w-3 h-3" />
+            </button>
+          </form>
+        ) : (
+          <button
+            type="button"
+            onClick={startRename}
+            title="Click to rename project"
+            className="hidden md:inline-flex items-center gap-1.5 px-2 py-0.5 rounded text-xs text-slate-600 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-slate-800 hover:text-slate-900 dark:hover:text-white border border-transparent hover:border-slate-300 dark:hover:border-slate-700 max-w-[240px] transition-colors group"
+          >
+            <span className="truncate font-medium">{projectName}</span>
+            <Pencil className="w-3 h-3 opacity-50 group-hover:opacity-100 shrink-0" />
+          </button>
+        )}
+
         <button
           type="button"
           onClick={onToggleTheme}
@@ -198,3 +265,4 @@ export const MenuBar: React.FC<MenuBarProps> = ({
     </header>
   );
 };
+

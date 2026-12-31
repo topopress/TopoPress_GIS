@@ -3,11 +3,10 @@
  * Produces a standard .mbtiles SQLite database with `metadata` and `tiles` tables
  * (TMS Y-axis row numbering) compatible with QGIS, Global Mapper, Gaia GPS, Avenza, and CalTopo.
  */
-import initSqlJs, { type SqlJsStatic } from 'sql.js';
-import sqlWasmUrl from 'sql.js/dist/sql-wasm-browser.wasm?url';
 import type { BBox, CropPolygonMask, GISLayer, UnitsSystem } from './types';
 import { lonLatToTilePixel, tilePixelToLonLat } from './crs';
 import { lonLatToScreen, renderMapScene } from './mapRenderer';
+import { getSqlJs } from './mbtilesStore';
 
 export const MAX_MBTILES_TILES = 600;
 
@@ -41,21 +40,6 @@ export interface ExportMBTilesOptions {
   offlineMode: boolean;
   cropPolygon?: CropPolygonMask | null;
   onProgress?: (done: number, total: number, currentZoom: number) => void;
-}
-
-let sqlJsPromise: Promise<SqlJsStatic> | null = null;
-
-function getSqlJs(): Promise<SqlJsStatic> {
-  if (!sqlJsPromise) {
-    const loader =
-      typeof initSqlJs === 'function'
-        ? initSqlJs
-        : (initSqlJs as unknown as { default: typeof initSqlJs }).default;
-    sqlJsPromise = loader({
-      locateFile: () => sqlWasmUrl,
-    });
-  }
-  return sqlJsPromise;
 }
 
 /** Compute exact XYZ tile bounds and total tile count for a geographic BBox across [minZoom..maxZoom] */
@@ -116,7 +100,7 @@ async function preloadZoomLevelTiles(
   level: MBTilesZoomRange,
   opts: Pick<ExportMBTilesOptions, 'layers' | 'crs' | 'units' | 'isDarkTheme' | 'offlineMode'>
 ): Promise<void> {
-  if (opts.offlineMode) return;
+  if (opts.offlineMode && !opts.layers.some((l) => l.visible && l.mbtiles)) return;
   const cols = level.xMax - level.xMin + 1;
   const rows = level.yMax - level.yMin + 1;
   const centerPxX = ((level.xMin + level.xMax + 1) / 2) * 256;

@@ -17,7 +17,15 @@ import {
   zoomViewportAroundScreenPoint,
   type MapViewportState,
 } from '../gis/mapRenderer';
-import { formatArea, formatDistance, polygonAreaSqM, polylineLengthM } from '../gis/geoprocessing';
+import {
+  areaAttributeForUnits,
+  distanceAttributeForUnits,
+  elevationAttributeForUnits,
+  formatArea,
+  formatDistance,
+  polygonAreaSqM,
+  polylineLengthM,
+} from '../gis/geoprocessing';
 import { sampleSyntheticElevationM } from '../gis/elevation';
 import { sampleElevationGridAt } from '../gis/demCompare';
 
@@ -47,6 +55,7 @@ interface MapCanvas2DProps {
   onSelectFeatures: (ids: string[], layerId?: string) => void;
   onAddFeature: (layerId: string, feature: GeoFeature) => void;
   onUpdateFeatureVertex: (layerId: string, featureId: string, vertexIndex: number, newCoord: LonLat) => void;
+  onFinishVertexEdit?: (layerId: string, featureId: string) => void;
   onSplitLineAt: (layerId: string, featureId: string, clickCoord: LonLat) => void;
   onProfileLineComplete: (start: LonLat, end: LonLat) => void;
   onContourBBoxComplete: (bbox: BBox) => void;
@@ -79,6 +88,7 @@ export const MapCanvas2D: React.FC<MapCanvas2DProps> = ({
   onSelectFeatures,
   onAddFeature,
   onUpdateFeatureVertex,
+  onFinishVertexEdit,
   onSplitLineAt,
   onProfileLineComplete,
   onContourBBoxComplete,
@@ -554,26 +564,38 @@ export const MapCanvas2D: React.FC<MapCanvas2DProps> = ({
         layers.find((l) => l.id === activeLayerId && l.kind === 'vector' && l.geometryType === 'Point') ??
         layers.find((l) => l.kind === 'vector' && l.geometryType === 'Point');
       const count = (targetLayer?.features?.length ?? 0) + 1;
-      let sampledElev = Number.NaN;
-      for (const l of layers) {
-        if (l.visible && l.elevationGrid) {
-          const v = sampleElevationGridAt(l.elevationGrid, coord[0], coord[1], 'bilinear');
-          if (Number.isFinite(v)) {
-            sampledElev = v;
-            break;
+      const elevKey = units === 'imperial' ? 'elevation_ft' : 'elevation_m';
+
+      let initialElevVal: number | string = 'Querying 1m DEM...';
+      let initialElevSource = 'USGS 3DEP 1m DEM';
+
+      if (offlineMode) {
+        let sampledElev = Number.NaN;
+        for (const l of layers) {
+          if (l.visible && l.elevationGrid) {
+            const v = sampleElevationGridAt(l.elevationGrid, coord[0], coord[1], 'bilinear');
+            if (Number.isFinite(v)) {
+              sampledElev = v;
+              break;
+            }
           }
         }
+        const elevM = Number.isFinite(sampledElev)
+          ? sampledElev
+          : sampleSyntheticElevationM(coord[0], coord[1]);
+        const elevAttr = elevationAttributeForUnits(elevM, units);
+        initialElevVal = elevAttr.value;
+        initialElevSource = Number.isFinite(sampledElev) ? 'Loaded DEM Layer' : 'Offline Fallback';
       }
-      const elev = Number(
-        (Number.isFinite(sampledElev) ? sampledElev : sampleSyntheticElevationM(coord[0], coord[1])).toFixed(2)
-      );
+
       onAddFeature(targetLayer?.id ?? '', {
-        id: `pt-${Date.now()}`,
+        id: `pt-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
         geometry: { type: 'Point', coordinates: coord },
         properties: {
           id: `PT-${String(count).padStart(2, '0')}`,
           name: `Point ${count}`,
-          elevation_m: elev,
+          [elevKey]: initialElevVal,
+          elevation_source: initialElevSource,
         },
       });
       return;
@@ -642,7 +664,11 @@ export const MapCanvas2D: React.FC<MapCanvas2DProps> = ({
   const handleMouseUp = () => {
     panStartRef.current = null;
     setIsMiddlePanning(false);
+    const finishedDrag = vertexDragRef.current;
     vertexDragRef.current = null;
+    if (finishedDrag) {
+      onFinishVertexEdit?.(finishedDrag.layerId, finishedDrag.featureId);
+    }
     if (dragBox) {
       const bbox: BBox = {
         minLon: Math.min(dragBox[0][0], dragBox[1][0]),
@@ -663,13 +689,14 @@ export const MapCanvas2D: React.FC<MapCanvas2DProps> = ({
         layers.find((l) => l.id === activeLayerId && l.kind === 'vector' && l.geometryType === 'LineString') ??
         layers.find((l) => l.kind === 'vector' && l.geometryType === 'LineString');
       const count = (targetLayer?.features?.length ?? 0) + 1;
+      const lenAttr = distanceAttributeForUnits(polylineLengthM(sketchPts), units, 'length');
       onAddFeature(targetLayer?.id ?? '', {
-        id: `ln-${Date.now()}`,
+        id: `ln-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
         geometry: { type: 'LineString', coordinates: sketchPts },
         properties: {
           id: `LN-${String(count).padStart(2, '0')}`,
           name: `Line ${count}`,
-          length_m: Math.round(polylineLengthM(sketchPts)),
+          [lenAttr.key]: lenAttr.value,
         },
       });
       setSketchPts([]);
@@ -679,13 +706,16 @@ export const MapCanvas2D: React.FC<MapCanvas2DProps> = ({
         layers.find((l) => l.kind === 'vector' && l.geometryType === 'Polygon');
       const count = (targetLayer?.features?.length ?? 0) + 1;
       const closed = [...sketchPts, sketchPts[0]];
+      const areaAttr = areaAttributeForUnits(polygonAreaSqM(closed), units);
+      const perimAttr = distanceAttributeForUnits(polylineLengthM(closed), units, 'perimeter');
       onAddFeature(targetLayer?.id ?? '', {
-        id: `pg-${Date.now()}`,
+        id: `pg-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
         geometry: { type: 'Polygon', coordinates: [closed] },
         properties: {
           id: `PG-${String(count).padStart(2, '0')}`,
           name: `Polygon ${count}`,
-          area_acres: Number((polygonAreaSqM(closed) / 4046.8564).toFixed(2)),
+          [areaAttr.key]: areaAttr.value,
+          [perimAttr.key]: perimAttr.value,
         },
       });
       setSketchPts([]);
@@ -722,7 +752,7 @@ export const MapCanvas2D: React.FC<MapCanvas2DProps> = ({
     pan: null,
     select: 'Select Mode — Click any vector feature to highlight & inspect attributes',
     identify: 'Identify Mode — Click a feature to open its attribute record',
-    'draw-point': 'Digitize Point — Click on the map to place a point feature (snap active)',
+    'draw-point': 'Digitize Point — Click map to place point (elevation sampled from USGS 1m DEM)',
     'draw-line': 'Digitize Line — Click vertices, double-click to finish LineString',
     'draw-polygon': 'Digitize Polygon — Click corners, double-click to close Polygon',
     'edit-vertex': 'Vertex Editor — Drag red square vertex handles on the active vector layer',
