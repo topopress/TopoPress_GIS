@@ -27,6 +27,7 @@ import {
   SquareDashed,
   Undo2,
   WifiOff,
+  X,
 } from 'lucide-react';
 import type { AppSettings, MapTool, ViewportMode } from '../gis/types';
 
@@ -37,7 +38,9 @@ interface ToolbarProps {
   canUndo: boolean;
   canRedo: boolean;
   selectedCount: number;
+  hasProfile: boolean;
   onSelectTool: (tool: MapTool) => void;
+  onClearProfile: () => void;
   onViewportModeChange: (mode: ViewportMode) => void;
   onUndo: () => void;
   onRedo: () => void;
@@ -88,7 +91,9 @@ export const Toolbar: React.FC<ToolbarProps> = ({
   canUndo,
   canRedo,
   selectedCount,
+  hasProfile,
   onSelectTool,
+  onClearProfile,
   onViewportModeChange,
   onUndo,
   onRedo,
@@ -198,10 +203,26 @@ export const Toolbar: React.FC<ToolbarProps> = ({
             <ToolBtn active={activeTool === 'measure-area'} title="Measure Area (Shift+M)" onClick={() => onSelectTool('measure-area')}>
               <SquareDashed className="w-3.5 h-3.5" />
             </ToolBtn>
-            <ToolBtn active={activeTool === 'elevation-profile'} title="Terrain Elevation Profile (L)" onClick={() => onSelectTool('elevation-profile')}>
-              <Activity className="w-3.5 h-3.5 text-amber-500" />
-              <span className="hidden 2xl:inline">Terrain Profile</span>
-            </ToolBtn>
+            {activeTool === 'elevation-profile' || hasProfile ? (
+              <button
+                type="button"
+                onClick={onClearProfile}
+                title="Clear the terrain profile line and close the profile window"
+                className="h-7 px-2 flex items-center gap-1.5 rounded text-xs font-medium whitespace-nowrap transition-colors bg-amber-500/15 text-amber-700 dark:text-amber-300 border border-amber-500/50 hover:bg-rose-500/15 hover:text-rose-600 dark:hover:text-rose-300 hover:border-rose-500/50"
+              >
+                <X className="w-3.5 h-3.5" />
+                <span>Clear Profile</span>
+              </button>
+            ) : (
+              <ToolBtn
+                active={false}
+                title="Terrain Elevation Profile (L)"
+                onClick={() => onSelectTool('elevation-profile')}
+              >
+                <Activity className="w-3.5 h-3.5 text-amber-500" />
+                <span>Terrain Profile</span>
+              </ToolBtn>
+            )}
             <ToolBtn title="USGS 1m 3DEP Contour Generator (Ctrl+Shift+C)" onClick={onOpenContourModal}>
               <Mountain className="w-3.5 h-3.5 text-emerald-500" />
               <span>3DEP Contours</span>

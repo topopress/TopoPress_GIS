@@ -1503,6 +1503,7 @@ export default function App() {
     setProfilePoints([]);
     setHoveredProfilePoint(null);
     setShowProfileWindow(false);
+    setActiveTool((prev) => (prev === 'elevation-profile' ? 'pan' : prev));
   }, []);
 
   // Global keyboard shortcuts honoring user Settings
@@ -1831,9 +1832,18 @@ export default function App() {
         },
         {
           id: 't-profile',
-          label: 'Terrain Elevation Profile Tool',
+          label:
+            activeTool === 'elevation-profile' || Boolean(profileLine) || profileLoading
+              ? 'Clear Terrain Profile Line'
+              : 'Terrain Elevation Profile Tool',
           shortcut: 'L',
-          onClick: () => setActiveTool('elevation-profile'),
+          onClick: () => {
+            if (activeTool === 'elevation-profile' || Boolean(profileLine) || profileLoading) {
+              handleClearProfile();
+            } else {
+              setActiveTool('elevation-profile');
+            }
+          },
         },
         { id: 'div-t1', label: '', divider: true },
         { id: 't-3d', label: 'Open 3D Terrain View', shortcut: '3', onClick: () => setViewportMode('3d') },
@@ -1940,7 +1950,9 @@ export default function App() {
         canUndo={undoStack.length > 0}
         canRedo={redoStack.length > 0}
         selectedCount={selectedFeatureIds.size}
+        hasProfile={Boolean(profileLine) || profileSamples.length > 0 || profileLoading}
         onSelectTool={setActiveTool}
+        onClearProfile={handleClearProfile}
         onViewportModeChange={setViewportMode}
         onUndo={handleUndo}
         onRedo={handleRedo}
