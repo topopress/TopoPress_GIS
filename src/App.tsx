@@ -112,6 +112,7 @@ import {
   type MiningTabId,
 } from './components/MiningGeologyModal';
 import { BufferModal, type BufferApplyResult } from './components/BufferModal';
+import { HelpManualModal } from './components/HelpManualModal';
 import type { DrillholeDataset } from './gis/miningGeology';
 
 const SETTINGS_STORAGE_KEY = 'topopress-gis-settings-v1';
@@ -213,6 +214,7 @@ export default function App() {
   const [exportModalTab, setExportModalTab] = useState<'formats' | 'web' | null>(null);
   const [showSettingsModal, setShowSettingsModal] = useState(false);
   const [webViewerManifest, setWebViewerManifest] = useState<WebProjectManifest | null>(null);
+  const [helpManualChapter, setHelpManualChapter] = useState<string | null>(null);
   const [showAboutModal, setShowAboutModal] = useState(false);
   const [tiffImportQueue, setTiffImportQueue] = useState<TiffInspectionResult[]>([]);
   const [tiffQueueIndex, setTiffQueueIndex] = useState(0);
@@ -1916,10 +1918,17 @@ export default function App() {
       const target = e.target as HTMLElement | null;
       if (target && ['INPUT', 'TEXTAREA', 'SELECT'].includes(target.tagName)) return;
 
+      if (e.key === 'F1') {
+        e.preventDefault();
+        setHelpManualChapter('getting-started');
+        return;
+      }
+
       if (e.key === 'Escape') {
         setShowIdentifyPopup(false);
         setShowSaveProjectModal(false);
         setShowBufferModal(false);
+        setHelpManualChapter(null);
         return;
       }
 
@@ -2415,6 +2424,33 @@ export default function App() {
       id: 'help',
       label: 'Help',
       items: [
+        {
+          id: 'hp-manual',
+          label: 'User Manual & Reference Guide...',
+          shortcut: 'F1',
+          onClick: () => setHelpManualChapter('getting-started'),
+        },
+        {
+          id: 'hp-dem-math',
+          label: 'DEM Compare & Volume Calculations...',
+          onClick: () => setHelpManualChapter('dem-compare'),
+        },
+        {
+          id: 'hp-mining-geo',
+          label: 'Mining Geology & Drillhole Formulas...',
+          onClick: () => setHelpManualChapter('mining-geology'),
+        },
+        {
+          id: 'hp-mining-calc',
+          label: 'Mining Reserves, Pit & Pillar Math...',
+          onClick: () => setHelpManualChapter('mining-reserves-planning'),
+        },
+        {
+          id: 'hp-shortcuts',
+          label: 'Keyboard Shortcuts & Revision Log...',
+          onClick: () => setHelpManualChapter('shortcuts-reference'),
+        },
+        { id: 'div-hp1', label: '', divider: true },
         { id: 'hp-about', label: 'About TopoPress GIS & Windows Portable Builds', onClick: () => setShowAboutModal(true) },
       ],
     },
@@ -2486,6 +2522,7 @@ export default function App() {
           )
         }
         onOpenSettings={() => setShowSettingsModal(true)}
+        onOpenHelpManual={() => setHelpManualChapter('getting-started')}
         onToggleSnap={() => setSettings((s) => ({ ...s, snapEnabled: !s.snapEnabled }))}
         onToggleOffline={() => setSettings((s) => ({ ...s, offlineMode: !s.offlineMode }))}
         onZoomFullExtent={handleZoomFullExtent}
@@ -3423,6 +3460,13 @@ export default function App() {
             </div>
           </form>
         </div>
+      )}
+
+      {helpManualChapter && (
+        <HelpManualModal
+          initialChapterId={helpManualChapter}
+          onClose={() => setHelpManualChapter(null)}
+        />
       )}
 
       {showAboutModal && (

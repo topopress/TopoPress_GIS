@@ -2,6 +2,7 @@ import React from 'react';
 import {
   Activity,
   ArrowUpDown,
+  BookOpen,
   Box,
   CircleDot,
   Compass,
@@ -58,6 +59,7 @@ interface ToolbarProps {
   onOpenExportDialog: () => void;
   onOpenWebViewer: () => void;
   onOpenSettings: () => void;
+  onOpenHelpManual: () => void;
   onToggleSnap: () => void;
   onToggleOffline: () => void;
   onZoomFullExtent: () => void;
@@ -113,6 +115,7 @@ export const Toolbar: React.FC<ToolbarProps> = ({
   onOpenExportDialog,
   onOpenWebViewer,
   onOpenSettings,
+  onOpenHelpManual,
   onToggleSnap,
   onToggleOffline,
   onZoomFullExtent,
@@ -327,6 +330,10 @@ export const Toolbar: React.FC<ToolbarProps> = ({
 
         <ToolBtn title="Application Settings & CRS Picker (Ctrl+,)" onClick={onOpenSettings}>
           <Settings className="w-3.5 h-3.5" />
+        </ToolBtn>
+
+        <ToolBtn title="TopoPress GIS User Manual & Calculations Guide (F1)" onClick={onOpenHelpManual}>
+          <BookOpen className="w-3.5 h-3.5 text-emerald-500" />
         </ToolBtn>
       </div>
     </div>
