@@ -4,9 +4,13 @@ import {
   Bookmark as BookmarkIcon,
   HardDrive,
   Info,
+  Layers,
+  MinusCircle,
+  Move,
   Palette,
   PanelRightClose,
   Plus,
+  PlusCircle,
   RefreshCw,
   ShieldCheck,
   Table2,
@@ -16,6 +20,7 @@ import type {
   Bookmark,
   GeoFeature,
   GISLayer,
+  MapTool,
   ProfileSample,
   RasterShaderConfig,
   TerrainShaderMode,
@@ -48,6 +53,9 @@ interface InspectorPanelProps {
   onUpdateFeatureProperty?: (layerId: string, featureId: string, key: string, value: string | number) => void;
   onAddFeatureProperty?: (layerId: string, key: string, value: string | number, targetFeatureIds?: string[]) => void;
   onDeleteFeatureProperty?: (layerId: string, key: string, targetFeatureIds?: string[]) => void;
+  activeTool?: MapTool;
+  onSelectTool?: (tool: MapTool) => void;
+  onDeleteSelected?: () => void;
   onVectorOp: (op: 'buffer' | 'simplify' | 'merge' | 'dissolve' | 'clip') => void;
   onToggleOffline: () => void;
   onCollapse: () => void;
@@ -74,6 +82,9 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
   onUpdateFeatureProperty,
   onAddFeatureProperty,
   onDeleteFeatureProperty,
+  activeTool,
+  onSelectTool,
+  onDeleteSelected,
   onVectorOp,
   onToggleOffline,
   onCollapse,
@@ -420,7 +431,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                       onClick={() => onVectorOp('buffer')}
                       className="px-2 py-1.5 text-[11px] font-medium rounded border border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-800 dark:text-slate-200"
                     >
-                      Buffer ({units === 'imperial' ? '+500ft' : '+150m'})
+                      Buffer / Offset...
                     </button>
                     <button
                       type="button"
@@ -520,7 +531,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                 Use the Select (V) or Identify (I) tool and click any vector feature on the map.
               </p>
             ) : (
-              <div className="space-y-2">
+              <div className="space-y-2.5">
                 <div className="flex items-center justify-between gap-2 text-[11px] text-slate-500 dark:text-slate-400 font-mono">
                   <span className="truncate">
                     {selectedFeature.layer.name} · {selectedFeature.feature.geometry.type}
@@ -528,6 +539,73 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                   <span className="shrink-0 tabular-nums">
                     {Object.keys(selectedFeature.feature.properties).length} fields
                   </span>
+                </div>
+
+                {/* Selected Feature Geometry Editing Actions */}
+                <div className="space-y-1.5 p-2 rounded border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-[#0f141c]">
+                  {selectedFeature.feature.geometry.type !== 'Point' && onSelectTool && (
+                    <div className="grid grid-cols-3 gap-1">
+                      <button
+                        type="button"
+                        onClick={() => onSelectTool('edit-vertex')}
+                        className={`px-1.5 py-1 rounded border text-[10.5px] font-medium flex items-center justify-center gap-1 transition-colors ${
+                          activeTool === 'edit-vertex'
+                            ? 'bg-emerald-600 text-white border-emerald-600'
+                            : 'bg-white dark:bg-slate-900 border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800'
+                        }`}
+                        title="Drag vertices to reshape feature"
+                      >
+                        <Move className="w-3 h-3" />
+                        <span>Move</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => onSelectTool('add-vertex')}
+                        className={`px-1.5 py-1 rounded border text-[10.5px] font-medium flex items-center justify-center gap-1 transition-colors ${
+                          activeTool === 'add-vertex'
+                            ? 'bg-emerald-600 text-white border-emerald-600'
+                            : 'bg-white dark:bg-slate-900 border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800'
+                        }`}
+                        title="Click an edge or midpoint to add a vertex"
+                      >
+                        <PlusCircle className="w-3 h-3 text-emerald-500" />
+                        <span>Add Vtx</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => onSelectTool('delete-vertex')}
+                        className={`px-1.5 py-1 rounded border text-[10.5px] font-medium flex items-center justify-center gap-1 transition-colors ${
+                          activeTool === 'delete-vertex'
+                            ? 'bg-rose-600 text-white border-rose-600'
+                            : 'bg-white dark:bg-slate-900 border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800'
+                        }`}
+                        title="Click a vertex handle to delete it"
+                      >
+                        <MinusCircle className="w-3 h-3 text-rose-500" />
+                        <span>Del Vtx</span>
+                      </button>
+                    </div>
+                  )}
+                  <div className="grid grid-cols-2 gap-1">
+                    <button
+                      type="button"
+                      onClick={() => onVectorOp('buffer')}
+                      className="px-2 py-1 rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 hover:bg-slate-100 dark:hover:bg-slate-800 text-[10.5px] font-medium text-slate-700 dark:text-slate-200 flex items-center justify-center gap-1"
+                    >
+                      <Layers className="w-3 h-3 text-cyan-500" />
+                      <span>Buffer / Offset...</span>
+                    </button>
+                    {onDeleteSelected && (
+                      <button
+                        type="button"
+                        onClick={onDeleteSelected}
+                        className="px-2 py-1 rounded border border-rose-300 dark:border-rose-800/70 bg-rose-50/70 dark:bg-rose-950/30 hover:bg-rose-100 dark:hover:bg-rose-900/50 text-[10.5px] font-medium text-rose-700 dark:text-rose-300 flex items-center justify-center gap-1"
+                      >
+                        <Trash2 className="w-3 h-3" />
+                        <span>Delete Feature</span>
+                      </button>
+                    )}
+                  </div>
                 </div>
                 <AttributeKeyValueTable
                   properties={selectedFeature.feature.properties}

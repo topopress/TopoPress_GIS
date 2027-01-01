@@ -7,9 +7,9 @@
 import type { BBox, CropPolygonMask, GeoFeature, GISLayer, LonLat, RasterShaderConfig } from './types';
 import { computeGridDerivatives, type ElevationGrid } from './elevation';
 
-export const GOOGLE_IMAGERY_URL = 'https://mt1.google.com/vt/lyrs=s&x={x}&y={y}&z={z}';
-export const GOOGLE_HYBRID_URL = 'https://mt1.google.com/vt/lyrs=y&x={x}&y={y}&z={z}';
-export const GOOGLE_LABELS_URL = 'https://mt1.google.com/vt/lyrs=h&x={x}&y={y}&z={z}';
+export const GOOGLE_IMAGERY_URL = 'https://mt{s}.google.com/vt/lyrs=s&x={x}&y={y}&z={z}';
+export const GOOGLE_HYBRID_URL = 'https://mt{s}.google.com/vt/lyrs=y&x={x}&y={y}&z={z}';
+export const GOOGLE_LABELS_URL = 'https://mt{s}.google.com/vt/lyrs=h&x={x}&y={y}&z={z}';
 
 export type TerrainOverlaySelection = 'google-imagery' | 'google-hybrid' | 'dem-shader' | string;
 
@@ -90,10 +90,16 @@ function buildWmsTileUrl(layer: GISLayer): string {
 }
 
 function expandTileUrl(template: string, z: number, x: number, y: number): string {
+  const shardIdx = Math.abs(x + y) & 3;
   let url = template
+    .replace('{s}', String(shardIdx))
     .replace('{z}', String(z))
     .replace('{x}', String(x))
     .replace('{y}', String(y));
+
+  if (/^https?:\/\/mt[0-3]\.google\.com\//i.test(url)) {
+    url = url.replace(/^(https?:\/\/mt)[0-3](\.google\.com\/)/i, `$1${shardIdx}$2`);
+  }
 
   if (url.includes('{bbox3857}')) {
     const tileSpan = (2 * ORIGIN_SHIFT) / Math.pow(2, z);

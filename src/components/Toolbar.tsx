@@ -14,11 +14,13 @@ import {
   Magnet,
   Map,
   Maximize2,
+  MinusCircle,
   MousePointer2,
   Mountain,
   Move,
   Pentagon,
   Pickaxe,
+  PlusCircle,
   Printer,
   Redo2,
   Ruler,
@@ -27,6 +29,7 @@ import {
   Spline,
   Square,
   SquareDashed,
+  Trash2,
   Undo2,
   WifiOff,
   X,
@@ -58,6 +61,7 @@ interface ToolbarProps {
   onToggleSnap: () => void;
   onToggleOffline: () => void;
   onZoomFullExtent: () => void;
+  onDeleteSelected: () => void;
   onVectorOp: (op: 'buffer' | 'simplify' | 'merge' | 'dissolve' | 'clip') => void;
 }
 
@@ -112,6 +116,7 @@ export const Toolbar: React.FC<ToolbarProps> = ({
   onToggleSnap,
   onToggleOffline,
   onZoomFullExtent,
+  onDeleteSelected,
   onVectorOp,
 }) => {
   const { toolbars } = settings;
@@ -186,12 +191,36 @@ export const Toolbar: React.FC<ToolbarProps> = ({
             >
               <Square className="w-3.5 h-3.5" />
             </ToolBtn>
-            <ToolBtn active={activeTool === 'edit-vertex'} title="Edit Feature Vertices" onClick={() => onSelectTool('edit-vertex')}>
+            <ToolBtn active={activeTool === 'edit-vertex'} title="Move Vertices — Drag handles on selected feature" onClick={() => onSelectTool('edit-vertex')}>
               <Move className="w-3.5 h-3.5" />
+            </ToolBtn>
+            <ToolBtn active={activeTool === 'add-vertex'} title="Add Vertex — Click an edge or midpoint on selected Line/Polygon" onClick={() => onSelectTool('add-vertex')}>
+              <PlusCircle className="w-3.5 h-3.5 text-emerald-500" />
+            </ToolBtn>
+            <ToolBtn active={activeTool === 'delete-vertex'} title="Delete Vertex — Click a vertex handle on selected Line/Polygon to remove it" onClick={() => onSelectTool('delete-vertex')}>
+              <MinusCircle className="w-3.5 h-3.5 text-rose-500" />
             </ToolBtn>
             <ToolBtn active={activeTool === 'split-line'} title="Split Line Feature" onClick={() => onSelectTool('split-line')}>
               <Scissors className="w-3.5 h-3.5" />
             </ToolBtn>
+            <button
+              type="button"
+              disabled={selectedCount === 0}
+              onClick={onDeleteSelected}
+              title={
+                selectedCount > 0
+                  ? `Delete ${selectedCount} selected ${selectedCount === 1 ? 'feature' : 'features'} (Delete)`
+                  : 'Delete Selected Feature (select a vector feature first)'
+              }
+              className={`h-7 px-2 flex items-center gap-1 rounded text-xs font-medium whitespace-nowrap transition-colors ${
+                selectedCount === 0
+                  ? 'opacity-35 cursor-not-allowed text-slate-500'
+                  : 'text-rose-600 dark:text-rose-400 hover:bg-rose-500/15'
+              }`}
+            >
+              <Trash2 className="w-3.5 h-3.5" />
+              {selectedCount > 0 && <span className="hidden xl:inline">Delete ({selectedCount})</span>}
+            </button>
             <ToolBtn active={settings.snapEnabled} title="Toggle Snap-to-Vertex" onClick={onToggleSnap}>
               <Magnet className="w-3.5 h-3.5" />
             </ToolBtn>
@@ -247,10 +276,10 @@ export const Toolbar: React.FC<ToolbarProps> = ({
               <span>Mining</span>
             </ToolBtn>
             <ToolBtn
-              title="Buffer active/selected vector layer"
+              title="Buffer / Exact Polygon Offset (Inside or Outside)..."
               onClick={() => onVectorOp('buffer')}
             >
-              <Layers className="w-3.5 h-3.5" />
+              <Layers className="w-3.5 h-3.5 text-cyan-500" />
               <span className="hidden 2xl:inline">Buffer</span>
             </ToolBtn>
             {selectedCount >= 2 && (

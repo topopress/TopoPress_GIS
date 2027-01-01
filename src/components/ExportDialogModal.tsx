@@ -27,7 +27,9 @@ import {
 import {
   estimateMBTilesPyramid,
   exportSingleMBTilesBlob,
-  MAX_MBTILES_TILES,
+  MBTILES_LARGE_EXPORT_ADVISORY_TILES,
+  MBTILES_MAX_ZOOM,
+  MBTILES_MIN_ZOOM,
   type MBTilesTileFormat,
 } from '../gis/mbtiles';
 import { exportLayersToDXF } from '../gis/dxfExporter';
@@ -187,9 +189,9 @@ export const ExportDialogModal: React.FC<ExportDialogModalProps> = ({
     [cropMaskOptions, selectedCropId]
   );
 
-  // MBTiles single-file SQLite pyramid settings
-  const defaultBaseZoom = Math.max(2, Math.min(18, Math.round(zoom)));
-  const [mbtilesMinZoom, setMbtilesMinZoom] = useState<number>(() => Math.max(2, defaultBaseZoom - 1));
+  // MBTiles single-file SQLite pyramid settings (full MBTiles 1.3 spec z0–z22, uncapped)
+  const defaultBaseZoom = Math.max(MBTILES_MIN_ZOOM, Math.min(MBTILES_MAX_ZOOM, Math.round(zoom)));
+  const [mbtilesMinZoom, setMbtilesMinZoom] = useState<number>(() => Math.max(MBTILES_MIN_ZOOM, defaultBaseZoom - 1));
   const [mbtilesMaxZoom, setMbtilesMaxZoom] = useState<number>(() => defaultBaseZoom);
   const [mbtilesTileFormat, setMbtilesTileFormat] = useState<MBTilesTileFormat>('png');
   const [mbtilesProgress, setMbtilesProgress] = useState<{
@@ -249,9 +251,16 @@ export const ExportDialogModal: React.FC<ExportDialogModalProps> = ({
   }, [units, screenPxSize]);
 
   const mbtilesEstimate = useMemo(
-    () => estimateMBTilesPyramid(exportBBox, mbtilesMinZoom, mbtilesMaxZoom),
-    [exportBBox, mbtilesMinZoom, mbtilesMaxZoom]
+    () => estimateMBTilesPyramid(exportBBox, mbtilesMinZoom, mbtilesMaxZoom, mbtilesTileFormat),
+    [exportBBox, mbtilesMinZoom, mbtilesMaxZoom, mbtilesTileFormat]
   );
+
+  const mbtilesEstSizeLabel = useMemo(() => {
+    const b = mbtilesEstimate.estimatedBytes;
+    if (b >= 1024 * 1024 * 1024) return `~${(b / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+    if (b >= 1024 * 1024) return `~${(b / (1024 * 1024)).toFixed(1)} MB`;
+    return `~${Math.max(1, Math.round(b / 1024))} KB`;
+  }, [mbtilesEstimate.estimatedBytes]);
 
   const mbtilesMaxZoomPixelSize = useMemo(
     () => metersPerPixel((exportBBox.minLat + exportBBox.maxLat) / 2, mbtilesMaxZoom) * unitFactor,
@@ -687,6 +696,8 @@ export const ExportDialogModal: React.FC<ExportDialogModalProps> = ({
           );
         }
       } else if (format === 'mbtiles') {
+        const controller = new AbortController();
+        exportAbortRef.current = controller;
         setMbtilesProgress({ done: 0, total: mbtilesEstimate.totalTiles, z: mbtilesMinZoom });
         const { blob, tileCount, minZoom, maxZoom } = await exportSingleMBTilesBlob({
           projectName,
@@ -700,6 +711,7 @@ export const ExportDialogModal: React.FC<ExportDialogModalProps> = ({
           isDarkTheme,
           offlineMode,
           cropPolygon: effectiveCropMask,
+          signal: controller.signal,
           onProgress: (done, total, z) => setMbtilesProgress({ done, total, z }),
         });
         triggerBrowserDownload(blob, `${safeSlug}.mbtiles`);
@@ -708,7 +720,7 @@ export const ExportDialogModal: React.FC<ExportDialogModalProps> = ({
           : `${Math.max(1, Math.round(blob.size / 1024))} KB`;
         const cropNote = effectiveCropMask ? ` · cropped to "${effectiveCropMask.label}"` : '';
         setStatus(
-          `Exported single SQLite MBTiles file ${safeSlug}.mbtiles (${tileCount} ${mbtilesTileFormat.toUpperCase()} tiles · z${minZoom}–z${maxZoom} · ${sizeKb}${cropNote})`
+          `Exported single SQLite MBTiles file ${safeSlug}.mbtiles (${tileCount.toLocaleString()} ${mbtilesTileFormat.toUpperCase()} tiles · z${minZoom}–z${maxZoom} · ${sizeKb}${cropNote})`
         );
       } else if (format === 'ascii-dem') {
         const { outW, outH, effPxX, effPxY } = resolutionPlan;
@@ -735,7 +747,11 @@ export const ExportDialogModal: React.FC<ExportDialogModalProps> = ({
         setStatus(`Exported PDF map sheet (${safeSlug}-map.pdf)`);
       }
     } catch (err) {
-      setStatus(`Export error: ${err instanceof Error ? err.message : 'Unable to complete export'}`);
+      if (err instanceof DOMException && err.name === 'AbortError') {
+        setStatus('Export cancelled.');
+      } else {
+        setStatus(`Export error: ${err instanceof Error ? err.message : 'Unable to complete export'}`);
+      }
     } finally {
       exportAbortRef.current = null;
       setJpegProgress(null);
@@ -1428,15 +1444,19 @@ export const ExportDialogModal: React.FC<ExportDialogModalProps> = ({
                 <div className="grid grid-cols-2 gap-3">
                   <label className="space-y-1">
                     <span className="text-[10.5px] font-medium text-slate-600 dark:text-slate-400">
-                      Min Zoom Level
+                      Min Zoom Level (z{MBTILES_MIN_ZOOM}–z{MBTILES_MAX_ZOOM})
                     </span>
                     <input
                       type="number"
-                      min={2}
-                      max={19}
+                      min={MBTILES_MIN_ZOOM}
+                      max={MBTILES_MAX_ZOOM}
                       value={mbtilesMinZoom}
                       onChange={(e) => {
-                        const v = Math.max(2, Math.min(19, Math.round(Number(e.target.value) || 2)));
+                        const raw = Number(e.target.value);
+                        const v = Math.max(
+                          MBTILES_MIN_ZOOM,
+                          Math.min(MBTILES_MAX_ZOOM, Number.isFinite(raw) ? Math.round(raw) : 0)
+                        );
                         setMbtilesMinZoom(v);
                         if (v > mbtilesMaxZoom) setMbtilesMaxZoom(v);
                       }}
@@ -1445,15 +1465,19 @@ export const ExportDialogModal: React.FC<ExportDialogModalProps> = ({
                   </label>
                   <label className="space-y-1">
                     <span className="text-[10.5px] font-medium text-slate-600 dark:text-slate-400">
-                      Max Zoom Level
+                      Max Zoom Level (z{MBTILES_MIN_ZOOM}–z{MBTILES_MAX_ZOOM})
                     </span>
                     <input
                       type="number"
-                      min={2}
-                      max={19}
+                      min={MBTILES_MIN_ZOOM}
+                      max={MBTILES_MAX_ZOOM}
                       value={mbtilesMaxZoom}
                       onChange={(e) => {
-                        const v = Math.max(2, Math.min(19, Math.round(Number(e.target.value) || 2)));
+                        const raw = Number(e.target.value);
+                        const v = Math.max(
+                          MBTILES_MIN_ZOOM,
+                          Math.min(MBTILES_MAX_ZOOM, Number.isFinite(raw) ? Math.round(raw) : 0)
+                        );
                         setMbtilesMaxZoom(v);
                         if (v < mbtilesMinZoom) setMbtilesMinZoom(v);
                       }}
@@ -1477,39 +1501,33 @@ export const ExportDialogModal: React.FC<ExportDialogModalProps> = ({
                   <button
                     type="button"
                     onClick={() => {
-                      setMbtilesMinZoom(Math.max(2, defaultBaseZoom - 2));
+                      setMbtilesMinZoom(Math.max(MBTILES_MIN_ZOOM, defaultBaseZoom - 2));
                       setMbtilesMaxZoom(defaultBaseZoom);
                     }}
                     className="px-2 py-0.5 rounded font-mono text-[10.5px] border bg-white dark:bg-slate-950 border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-300 hover:border-emerald-500"
                   >
-                    Overview (z{Math.max(2, defaultBaseZoom - 2)}–z{defaultBaseZoom})
+                    Overview (z{Math.max(MBTILES_MIN_ZOOM, defaultBaseZoom - 2)}–z{defaultBaseZoom})
                   </button>
                   <button
                     type="button"
                     onClick={() => {
-                      setMbtilesMinZoom(Math.max(2, defaultBaseZoom - 1));
-                      setMbtilesMaxZoom(Math.min(19, defaultBaseZoom + 1));
+                      setMbtilesMinZoom(Math.max(MBTILES_MIN_ZOOM, defaultBaseZoom - 1));
+                      setMbtilesMaxZoom(Math.min(MBTILES_MAX_ZOOM, defaultBaseZoom + 2));
                     }}
                     className="px-2 py-0.5 rounded font-mono text-[10.5px] border bg-white dark:bg-slate-950 border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-300 hover:border-emerald-500"
                   >
-                    Detailed (z{Math.max(2, defaultBaseZoom - 1)}–z{Math.min(19, defaultBaseZoom + 1)})
+                    High-Detail (z{Math.max(MBTILES_MIN_ZOOM, defaultBaseZoom - 1)}–z{Math.min(MBTILES_MAX_ZOOM, defaultBaseZoom + 2)})
                   </button>
                 </div>
 
                 <div className="pt-2 border-t border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono tabular-nums">
                   <span className="text-slate-700 dark:text-slate-200">
                     Tiles:{' '}
-                    <strong
-                      className={
-                        mbtilesEstimate.exceedsLimit
-                          ? 'text-amber-600 dark:text-amber-400'
-                          : 'text-emerald-600 dark:text-emerald-400'
-                      }
-                    >
+                    <strong className="text-emerald-600 dark:text-emerald-400">
                       {mbtilesEstimate.totalTiles.toLocaleString()}
                     </strong>{' '}
                     <span className="text-slate-500 dark:text-slate-400">
-                      (z{mbtilesMinZoom}–z{mbtilesMaxZoom}, 256×256 {mbtilesTileFormat.toUpperCase()})
+                      (z{mbtilesMinZoom}–z{mbtilesMaxZoom}, {mbtilesEstSizeLabel} est.)
                     </span>
                   </span>
                   <span className="text-slate-600 dark:text-slate-300">
@@ -1520,12 +1538,12 @@ export const ExportDialogModal: React.FC<ExportDialogModalProps> = ({
                   </span>
                 </div>
 
-                {mbtilesEstimate.exceedsLimit && (
+                {mbtilesEstimate.totalTiles >= MBTILES_LARGE_EXPORT_ADVISORY_TILES && (
                   <div className="flex items-start gap-2 p-2 rounded bg-amber-50 dark:bg-amber-950/40 border border-amber-300 dark:border-amber-800 text-[11px] text-amber-800 dark:text-amber-200">
                     <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5 text-amber-500" />
                     <span>
-                      {mbtilesEstimate.totalTiles.toLocaleString()} tiles exceeds the {MAX_MBTILES_TILES}-tile
-                      limit. Lower Max Zoom or zoom into a smaller area before exporting.
+                      Large MBTiles pyramid ({mbtilesEstimate.totalTiles.toLocaleString()} tiles, {mbtilesEstSizeLabel} est.).
+                      No tile cap is enforced—export will process in chunked batches (JPG is ~3× smaller than PNG for large archives) and can be cancelled anytime.
                     </span>
                   </div>
                 )}
@@ -1535,7 +1553,7 @@ export const ExportDialogModal: React.FC<ExportDialogModalProps> = ({
                     <div className="flex items-center justify-between text-[10.5px] font-mono text-emerald-700 dark:text-emerald-400 tabular-nums">
                       <span>Packing SQLite .mbtiles (zoom {mbtilesProgress.z})...</span>
                       <span>
-                        {mbtilesProgress.done} / {mbtilesProgress.total} tiles
+                        {mbtilesProgress.done.toLocaleString()} / {mbtilesProgress.total.toLocaleString()} tiles
                       </span>
                     </div>
                     <div className="h-1.5 w-full rounded bg-slate-200 dark:bg-slate-800 overflow-hidden">
@@ -1593,7 +1611,7 @@ export const ExportDialogModal: React.FC<ExportDialogModalProps> = ({
               )}
               <button
                 type="button"
-                disabled={busy || (format === 'mbtiles' && mbtilesEstimate.exceedsLimit)}
+                disabled={busy}
                 onClick={handleExportFormat}
                 className="px-4 py-1.5 rounded bg-emerald-600 hover:bg-emerald-700 text-white font-semibold disabled:opacity-60"
               >

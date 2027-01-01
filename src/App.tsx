@@ -32,7 +32,6 @@ import {
 } from './gis/elevation';
 import {
   areaAttributeForUnits,
-  bufferFeature,
   clipFeaturesToBBox,
   computeFeaturesBBox,
   dissolveFeatures,
@@ -112,6 +111,7 @@ import {
   type MiningModalSessionState,
   type MiningTabId,
 } from './components/MiningGeologyModal';
+import { BufferModal, type BufferApplyResult } from './components/BufferModal';
 import type { DrillholeDataset } from './gis/miningGeology';
 
 const SETTINGS_STORAGE_KEY = 'topopress-gis-settings-v1';
@@ -202,6 +202,7 @@ export default function App() {
   const [showMiningModal, setShowMiningModal] = useState(false);
   const [miningInitialTab, setMiningInitialTab] = useState<MiningTabId>('drillholes');
   const [miningSession, setMiningSession] = useState<MiningModalSessionState | null>(null);
+  const [showBufferModal, setShowBufferModal] = useState(false);
   const [cropDrawReturnTo, setCropDrawReturnTo] = useState<
     'compare' | 'contour' | 'export' | 'raster-calc' | 'vector-grid' | 'crop-raster' | 'mining-geology' | null
   >(null);
@@ -744,6 +745,11 @@ export default function App() {
     }
   };
 
+  const handleStartVertexEdit = useCallback(() => {
+    setUndoStack((u) => [...u.slice(-24), layers]);
+    setRedoStack([]);
+  }, [layers]);
+
   const handleUpdateFeatureVertex = (
     layerId: string,
     featureId: string,
@@ -798,6 +804,196 @@ export default function App() {
       })
     );
   };
+
+  const handleInsertFeatureVertex = (
+    layerId: string,
+    featureId: string,
+    insertAfterIdx: number,
+    newCoord: LonLat
+  ) => {
+    let featureLabel = 'feature';
+    commitLayers((prev) =>
+      prev.map((l) => {
+        if (l.id !== layerId || !l.features) return l;
+        return {
+          ...l,
+          features: l.features.map((f) => {
+            if (f.id !== featureId) return f;
+            featureLabel = String(f.properties.name ?? f.id);
+            if (f.geometry.type === 'LineString') {
+              const coords = [...(f.geometry.coordinates as LonLat[])];
+              const insertAt = Math.max(1, Math.min(coords.length, insertAfterIdx + 1));
+              coords.splice(insertAt, 0, newCoord);
+              const nextProps = { ...f.properties };
+              if ('length_m' in nextProps || 'length_ft' in nextProps) {
+                const lenAttr = distanceAttributeForUnits(polylineLengthM(coords), settings.units, 'length');
+                delete nextProps.length_m;
+                delete nextProps.length_ft;
+                nextProps[lenAttr.key] = lenAttr.value;
+              }
+              return { ...f, geometry: { type: 'LineString', coordinates: coords }, properties: nextProps };
+            }
+            if (f.geometry.type === 'Polygon') {
+              const rings = (f.geometry.coordinates as LonLat[][]).map((r) => [...r]);
+              if (rings[0] && rings[0].length >= 3) {
+                const outer = rings[0];
+                const isClosed =
+                  outer.length > 1 &&
+                  outer[0][0] === outer[outer.length - 1][0] &&
+                  outer[0][1] === outer[outer.length - 1][1];
+                const unique = isClosed ? outer.slice(0, -1) : outer;
+                const insertAt = Math.max(1, Math.min(unique.length, insertAfterIdx + 1));
+                unique.splice(insertAt, 0, newCoord);
+                const nextOuter = [...unique, unique[0]];
+                rings[0] = nextOuter;
+                const nextProps = { ...f.properties };
+                if ('area_acres' in nextProps || 'area_ha' in nextProps || 'acreage' in nextProps) {
+                  const areaAttr = areaAttributeForUnits(polygonAreaSqM(nextOuter), settings.units);
+                  delete nextProps.area_acres;
+                  delete nextProps.area_ha;
+                  delete nextProps.acreage;
+                  nextProps[areaAttr.key] = areaAttr.value;
+                }
+                if ('perimeter_m' in nextProps || 'perimeter_ft' in nextProps) {
+                  const perimAttr = distanceAttributeForUnits(
+                    polylineLengthM(nextOuter),
+                    settings.units,
+                    'perimeter'
+                  );
+                  delete nextProps.perimeter_m;
+                  delete nextProps.perimeter_ft;
+                  nextProps[perimAttr.key] = perimAttr.value;
+                }
+                return { ...f, geometry: { type: 'Polygon', coordinates: rings }, properties: nextProps };
+              }
+            }
+            return f;
+          }),
+        };
+      })
+    );
+    notify(`Added vertex to "${featureLabel}"`);
+  };
+
+  const handleDeleteFeatureVertex = (
+    layerId: string,
+    featureId: string,
+    vertexIdx: number
+  ) => {
+    const targetLayer = layers.find((l) => l.id === layerId);
+    const feat = targetLayer?.features?.find((f) => f.id === featureId);
+    if (!feat) return;
+
+    if (feat.geometry.type === 'LineString') {
+      const coords = feat.geometry.coordinates as LonLat[];
+      if (coords.length <= 2) {
+        notify('A line requires at least 2 vertices');
+        return;
+      }
+    } else if (feat.geometry.type === 'Polygon') {
+      const outer = (feat.geometry.coordinates as LonLat[][])[0] ?? [];
+      const isClosed =
+        outer.length > 1 &&
+        outer[0][0] === outer[outer.length - 1][0] &&
+        outer[0][1] === outer[outer.length - 1][1];
+      const uniqueCount = isClosed ? outer.length - 1 : outer.length;
+      if (uniqueCount <= 3) {
+        notify('A polygon requires at least 3 vertices');
+        return;
+      }
+    } else {
+      return;
+    }
+
+    const featureLabel = String(feat.properties.name ?? feat.id);
+    commitLayers((prev) =>
+      prev.map((l) => {
+        if (l.id !== layerId || !l.features) return l;
+        return {
+          ...l,
+          features: l.features.map((f) => {
+            if (f.id !== featureId) return f;
+            if (f.geometry.type === 'LineString') {
+              const coords = [...(f.geometry.coordinates as LonLat[])];
+              if (vertexIdx < 0 || vertexIdx >= coords.length || coords.length <= 2) return f;
+              coords.splice(vertexIdx, 1);
+              const nextProps = { ...f.properties };
+              if ('length_m' in nextProps || 'length_ft' in nextProps) {
+                const lenAttr = distanceAttributeForUnits(polylineLengthM(coords), settings.units, 'length');
+                delete nextProps.length_m;
+                delete nextProps.length_ft;
+                nextProps[lenAttr.key] = lenAttr.value;
+              }
+              return { ...f, geometry: { type: 'LineString', coordinates: coords }, properties: nextProps };
+            }
+            if (f.geometry.type === 'Polygon') {
+              const rings = (f.geometry.coordinates as LonLat[][]).map((r) => [...r]);
+              const outer = rings[0] ?? [];
+              const isClosed =
+                outer.length > 1 &&
+                outer[0][0] === outer[outer.length - 1][0] &&
+                outer[0][1] === outer[outer.length - 1][1];
+              const unique = isClosed ? outer.slice(0, -1) : [...outer];
+              if (vertexIdx < 0 || vertexIdx >= unique.length || unique.length <= 3) return f;
+              unique.splice(vertexIdx, 1);
+              const nextOuter = [...unique, unique[0]];
+              rings[0] = nextOuter;
+              const nextProps = { ...f.properties };
+              if ('area_acres' in nextProps || 'area_ha' in nextProps || 'acreage' in nextProps) {
+                const areaAttr = areaAttributeForUnits(polygonAreaSqM(nextOuter), settings.units);
+                delete nextProps.area_acres;
+                delete nextProps.area_ha;
+                delete nextProps.acreage;
+                nextProps[areaAttr.key] = areaAttr.value;
+              }
+              if ('perimeter_m' in nextProps || 'perimeter_ft' in nextProps) {
+                const perimAttr = distanceAttributeForUnits(
+                  polylineLengthM(nextOuter),
+                  settings.units,
+                  'perimeter'
+                );
+                delete nextProps.perimeter_m;
+                delete nextProps.perimeter_ft;
+                nextProps[perimAttr.key] = perimAttr.value;
+              }
+              return { ...f, geometry: { type: 'Polygon', coordinates: rings }, properties: nextProps };
+            }
+            return f;
+          }),
+        };
+      })
+    );
+    notify(`Deleted vertex from "${featureLabel}"`);
+  };
+
+  const handleDeleteSelectedFeatures = useCallback(() => {
+    if (selectedFeatureIds.size === 0) {
+      notify('Select one or more vector features first to delete.');
+      return;
+    }
+    let deletedCount = 0;
+    for (const l of layers) {
+      if (l.kind !== 'vector' || !l.features) continue;
+      for (const f of l.features) {
+        if (selectedFeatureIds.has(f.id)) deletedCount++;
+      }
+    }
+    if (deletedCount === 0) {
+      setSelectedFeatureIds(new Set());
+      return;
+    }
+    commitLayers((prev) =>
+      prev.map((l) => {
+        if (l.kind !== 'vector' || !l.features) return l;
+        const remaining = l.features.filter((f) => !selectedFeatureIds.has(f.id));
+        if (remaining.length === l.features.length) return l;
+        return { ...l, features: remaining };
+      })
+    );
+    setSelectedFeatureIds(new Set());
+    setShowIdentifyPopup(false);
+    notify(`Deleted ${deletedCount} selected ${deletedCount === 1 ? 'feature' : 'features'}`);
+  }, [commitLayers, layers, notify, selectedFeatureIds]);
 
   const handleFinishVertexEdit = (layerId: string, featureId: string) => {
     const targetLayer = layers.find((l) => l.id === layerId);
@@ -908,6 +1104,16 @@ export default function App() {
 
   // Vector Geoprocessing Suite (Buffer, Simplify, Merge, Dissolve, Clip)
   const handleVectorOp = (op: 'buffer' | 'simplify' | 'merge' | 'dissolve' | 'clip') => {
+    if (op === 'buffer') {
+      const hasAnyVector = layers.some((l) => l.kind === 'vector' && (l.features?.length ?? 0) > 0);
+      if (!hasAnyVector) {
+        notify('Select or load a vector layer with features first.');
+        return;
+      }
+      setShowBufferModal(true);
+      return;
+    }
+
     const target =
       (activeLayer?.kind === 'vector' ? activeLayer : null) ??
       layers.find((l) => l.kind === 'vector' && l.visible);
@@ -919,36 +1125,7 @@ export default function App() {
     const selectedSubset = target.features.filter((f) => selectedFeatureIds.has(f.id));
     const workingSet = selectedSubset.length > 0 ? selectedSubset : target.features;
 
-    if (op === 'buffer') {
-      const bufferMeters = settings.units === 'imperial' ? 500 * 0.3048 : 150;
-      const bufferLabel = settings.units === 'imperial' ? '500ft' : '150m';
-      const buffered = workingSet.map((f) => bufferFeature(f, bufferMeters, settings.units));
-      const newLayer: GISLayer = {
-        id: `buf-${Date.now()}`,
-        name: `${target.name} (${bufferLabel} Buffer)`,
-        kind: 'vector',
-        group: 'Analysis Outputs',
-        visible: true,
-        opacity: 0.7,
-        blendMode: 'source-over',
-        crs: target.crs,
-        format: 'Derived Buffer',
-        geometryType: 'Polygon',
-        features: buffered,
-        symbology: {
-          mode: 'single',
-          strokeColor: '#06b6d4',
-          fillColor: '#06b6d4',
-          fillOpacity: 0.22,
-          strokeWidth: 1.8,
-          pointRadius: 4,
-          rules: [],
-        },
-      };
-      commitLayers((prev) => [newLayer, ...prev]);
-      setActiveLayerId(newLayer.id);
-      notify(`Created ${bufferLabel} buffer layer (${buffered.length} polygons)`);
-    } else if (op === 'simplify') {
+    if (op === 'simplify') {
       commitLayers((prev) =>
         prev.map((l) =>
           l.id === target.id
@@ -1030,6 +1207,54 @@ export default function App() {
       setSelectedFeatureIds(new Set([merged.id]));
       notify(`Merged ${workingSet.length} features`);
     }
+  };
+
+  const handleApplyBuffer = (result: BufferApplyResult) => {
+    const sourceLayer = layers.find((l) => l.id === result.sourceLayerId);
+    if (result.outputMode === 'new-layer') {
+      const newLayer: GISLayer = {
+        id: `buf-${Date.now()}`,
+        name: result.newLayerName,
+        kind: 'vector',
+        group: 'Analysis Outputs',
+        visible: true,
+        opacity: 0.85,
+        blendMode: 'source-over',
+        crs: sourceLayer?.crs ?? settings.defaultCrs,
+        format: 'Exact Offset Buffer',
+        geometryType: 'Polygon',
+        features: result.bufferedFeatures,
+        symbology: {
+          mode: 'single',
+          strokeColor: result.newLayerColor,
+          fillColor: result.newLayerColor,
+          fillOpacity: 0.2,
+          strokeWidth: 2,
+          pointRadius: 4,
+          rules: [],
+        },
+      };
+      commitLayers((prev) => [newLayer, ...prev]);
+      setActiveLayerId(newLayer.id);
+    } else if (result.targetLayerId) {
+      const replaceSet = result.replaceSourceFeatures ? new Set(result.sourceFeatureIds) : null;
+      commitLayers((prev) =>
+        prev.map((l) => {
+          if (l.id !== result.targetLayerId) return l;
+          const existing = l.features ?? [];
+          const base = replaceSet ? existing.filter((f) => !replaceSet.has(f.id)) : existing;
+          return {
+            ...l,
+            visible: true,
+            features: [...base, ...result.bufferedFeatures],
+          };
+        })
+      );
+      setActiveLayerId(result.targetLayerId);
+    }
+    setSelectedFeatureIds(new Set(result.bufferedFeatures.map((f) => f.id)));
+    setShowBufferModal(false);
+    notify(result.summary);
   };
 
   // Unified Local File Importer (Vector, DEM, MBTiles, and JPG/PNG + JGW/PGW/WLD World Files)
@@ -1694,6 +1919,13 @@ export default function App() {
       if (e.key === 'Escape') {
         setShowIdentifyPopup(false);
         setShowSaveProjectModal(false);
+        setShowBufferModal(false);
+        return;
+      }
+
+      if ((e.key === 'Delete' || e.key === 'Backspace') && selectedFeatureIds.size > 0) {
+        e.preventDefault();
+        handleDeleteSelectedFeatures();
         return;
       }
 
@@ -1739,7 +1971,14 @@ export default function App() {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [settings.shortcuts, handleUndo, handleRedo, handleSaveProjectClick]);
+  }, [
+    settings.shortcuts,
+    handleUndo,
+    handleRedo,
+    handleSaveProjectClick,
+    handleDeleteSelectedFeatures,
+    selectedFeatureIds.size,
+  ]);
 
   // Windows-style 11-Menu GIS Menu Bar
   const menus: MenuGroupSpec[] = [
@@ -1796,8 +2035,21 @@ export default function App() {
         { id: 'undo', label: 'Undo', shortcut: 'Ctrl+Z', disabled: undoStack.length === 0, onClick: handleUndo },
         { id: 'redo', label: 'Redo', shortcut: 'Ctrl+Y', disabled: redoStack.length === 0, onClick: handleRedo },
         { id: 'div-e1', label: '', divider: true },
-        { id: 'edit-vertex', label: 'Vertex Editor', checked: activeTool === 'edit-vertex', onClick: () => setActiveTool('edit-vertex') },
+        { id: 'edit-vertex', label: 'Move Vertices (Vertex Editor)', checked: activeTool === 'edit-vertex', onClick: () => setActiveTool('edit-vertex') },
+        { id: 'add-vertex', label: 'Add Vertex to Edge', checked: activeTool === 'add-vertex', onClick: () => setActiveTool('add-vertex') },
+        { id: 'delete-vertex', label: 'Delete Vertex', checked: activeTool === 'delete-vertex', onClick: () => setActiveTool('delete-vertex') },
         { id: 'split-line', label: 'Split LineString', checked: activeTool === 'split-line', onClick: () => setActiveTool('split-line') },
+        { id: 'div-e2', label: '', divider: true },
+        {
+          id: 'delete-selected',
+          label:
+            selectedFeatureIds.size > 0
+              ? `Delete Selected Feature${selectedFeatureIds.size === 1 ? '' : `s (${selectedFeatureIds.size})`}`
+              : 'Delete Selected Feature',
+          shortcut: 'Delete',
+          disabled: selectedFeatureIds.size === 0,
+          onClick: handleDeleteSelectedFeatures,
+        },
         {
           id: 'snap-toggle',
           label: 'Snap to Vertex / Grid',
@@ -1912,7 +2164,7 @@ export default function App() {
         { id: 'div-vec1', label: '', divider: true },
         {
           id: 'v-buf',
-          label: `Buffer Active Layer (${settings.units === 'imperial' ? '+500ft' : '+150m'})`,
+          label: 'Buffer / Exact Polygon Offset (Inside or Outside)...',
           onClick: () => handleVectorOp('buffer'),
         },
         { id: 'v-clip', label: 'Clip to Current View Extent', onClick: () => handleVectorOp('clip') },
@@ -2237,6 +2489,7 @@ export default function App() {
         onToggleSnap={() => setSettings((s) => ({ ...s, snapEnabled: !s.snapEnabled }))}
         onToggleOffline={() => setSettings((s) => ({ ...s, offlineMode: !s.offlineMode }))}
         onZoomFullExtent={handleZoomFullExtent}
+        onDeleteSelected={handleDeleteSelectedFeatures}
         onVectorOp={handleVectorOp}
       />
 
@@ -2416,7 +2669,10 @@ export default function App() {
                     }
                   }}
                   onAddFeature={handleAddFeature}
+                  onStartVertexEdit={handleStartVertexEdit}
                   onUpdateFeatureVertex={handleUpdateFeatureVertex}
+                  onInsertFeatureVertex={handleInsertFeatureVertex}
+                  onDeleteFeatureVertex={handleDeleteFeatureVertex}
                   onFinishVertexEdit={handleFinishVertexEdit}
                   onSplitLineAt={handleSplitLineAt}
                   onProfileLineComplete={(start, end) => {
@@ -2564,6 +2820,9 @@ export default function App() {
               onUpdateFeatureProperty={handleUpdateFeatureProperty}
               onAddFeatureProperty={handleAddFeatureProperty}
               onDeleteFeatureProperty={handleDeleteFeatureProperty}
+              activeTool={activeTool}
+              onSelectTool={setActiveTool}
+              onDeleteSelected={handleDeleteSelectedFeatures}
               onVectorOp={handleVectorOp}
               onToggleOffline={() => setSettings((s) => ({ ...s, offlineMode: !s.offlineMode }))}
               onCollapse={() =>
@@ -2941,6 +3200,17 @@ export default function App() {
             setPendingCropMaskId(null);
             setCropRasterInitialLayerId(null);
           }}
+        />
+      )}
+
+      {showBufferModal && (
+        <BufferModal
+          layers={layers}
+          activeLayerId={activeLayerId}
+          selectedFeatureIds={selectedFeatureIds}
+          units={settings.units}
+          onApply={handleApplyBuffer}
+          onClose={() => setShowBufferModal(false)}
         />
       )}
 

@@ -54,7 +54,10 @@ interface MapCanvas2DProps {
   onCursorMove: (coord: LonLat, elevationM: number) => void;
   onSelectFeatures: (ids: string[], layerId?: string) => void;
   onAddFeature: (layerId: string, feature: GeoFeature) => void;
+  onStartVertexEdit?: () => void;
   onUpdateFeatureVertex: (layerId: string, featureId: string, vertexIndex: number, newCoord: LonLat) => void;
+  onInsertFeatureVertex?: (layerId: string, featureId: string, insertAfterIdx: number, newCoord: LonLat) => void;
+  onDeleteFeatureVertex?: (layerId: string, featureId: string, vertexIndex: number) => void;
   onFinishVertexEdit?: (layerId: string, featureId: string) => void;
   onSplitLineAt: (layerId: string, featureId: string, clickCoord: LonLat) => void;
   onProfileLineComplete: (start: LonLat, end: LonLat) => void;
@@ -87,7 +90,10 @@ export const MapCanvas2D: React.FC<MapCanvas2DProps> = ({
   onCursorMove,
   onSelectFeatures,
   onAddFeature,
+  onStartVertexEdit,
   onUpdateFeatureVertex,
+  onInsertFeatureVertex,
+  onDeleteFeatureVertex,
   onFinishVertexEdit,
   onSplitLineAt,
   onProfileLineComplete,
@@ -98,6 +104,7 @@ export const MapCanvas2D: React.FC<MapCanvas2DProps> = ({
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const [size, setSize] = useState({ width: 900, height: 600 });
   const [tileTick, setTileTick] = useState(0);
+  const handleTileLoaded = useCallback(() => setTileTick((t) => t + 1), []);
 
   // Interactive sketching / panning / dragging state
   const [sketchPts, setSketchPts] = useState<LonLat[]>([]);
@@ -112,6 +119,19 @@ export const MapCanvas2D: React.FC<MapCanvas2DProps> = ({
     clickMode: boolean;
   } | null>(null);
   const [isMiddlePanning, setIsMiddlePanning] = useState(false);
+  const [hoveredEdgeInsert, setHoveredEdgeInsert] = useState<{
+    layerId: string;
+    featureId: string;
+    insertAfterIdx: number;
+    coord: LonLat;
+    screenPt: [number, number];
+  } | null>(null);
+  const [hoveredDeleteVertex, setHoveredDeleteVertex] = useState<{
+    layerId: string;
+    featureId: string;
+    vertexIdx: number;
+    screenPt: [number, number];
+  } | null>(null);
 
   const panStartRef = useRef<{ x: number; y: number; startCenter: LonLat } | null>(null);
   const vertexDragRef = useRef<{ layerId: string; featureId: string; vertexIdx: number } | null>(null);
@@ -121,6 +141,8 @@ export const MapCanvas2D: React.FC<MapCanvas2DProps> = ({
     setSketchPts([]);
     setDragBox(null);
     setRectDraft(null);
+    setHoveredEdgeInsert(null);
+    setHoveredDeleteVertex(null);
   }, [activeTool]);
 
   // Live Shift constraint toggle and Escape cancel while sketching rectangles or polygons
@@ -283,6 +305,15 @@ export const MapCanvas2D: React.FC<MapCanvas2DProps> = ({
     ctx.save();
     ctx.scale(dpr, dpr);
 
+    const vertexToolMode =
+      activeTool === 'edit-vertex'
+        ? 'move'
+        : activeTool === 'add-vertex'
+          ? 'add'
+          : activeTool === 'delete-vertex'
+            ? 'delete'
+            : null;
+
     const { tilesFailed } = renderMapScene(ctx, {
       layers,
       vp,
@@ -296,7 +327,8 @@ export const MapCanvas2D: React.FC<MapCanvas2DProps> = ({
       selectedFeatureIds,
       activeLayerId,
       editVertexMode: activeTool === 'edit-vertex',
-      onTileLoaded: () => setTileTick((t) => t + 1),
+      vertexToolMode,
+      onTileLoaded: handleTileLoaded,
     });
     onOfflineTileFallbackNotice(tilesFailed);
 
@@ -568,6 +600,52 @@ export const MapCanvas2D: React.FC<MapCanvas2DProps> = ({
       ctx.restore();
     }
 
+    // Draw live Add Vertex hover preview on segment
+    if (activeTool === 'add-vertex' && hoveredEdgeInsert) {
+      const [hx, hy] = hoveredEdgeInsert.screenPt;
+      ctx.save();
+      ctx.fillStyle = '#10b981';
+      ctx.strokeStyle = '#ffffff';
+      ctx.lineWidth = 2.2;
+      ctx.beginPath();
+      ctx.arc(hx, hy, 7.5, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+
+      ctx.strokeStyle = '#ffffff';
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.moveTo(hx - 3.5, hy);
+      ctx.lineTo(hx + 3.5, hy);
+      ctx.moveTo(hx, hy - 3.5);
+      ctx.lineTo(hx, hy + 3.5);
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    // Draw live Delete Vertex hover highlight
+    if (activeTool === 'delete-vertex' && hoveredDeleteVertex) {
+      const [hx, hy] = hoveredDeleteVertex.screenPt;
+      ctx.save();
+      ctx.fillStyle = '#e11d48';
+      ctx.strokeStyle = '#ffffff';
+      ctx.lineWidth = 2.2;
+      ctx.beginPath();
+      ctx.arc(hx, hy, 8, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+
+      ctx.strokeStyle = '#ffffff';
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.moveTo(hx - 3.2, hy - 3.2);
+      ctx.lineTo(hx + 3.2, hy + 3.2);
+      ctx.moveTo(hx + 3.2, hy - 3.2);
+      ctx.lineTo(hx - 3.2, hy + 3.2);
+      ctx.stroke();
+      ctx.restore();
+    }
+
     // Draw snap indicator crosshair
     if (snapTarget && (activeTool.startsWith('draw') || activeTool === 'edit-vertex' || activeTool.startsWith('measure'))) {
       const [sx, sy] = lonLatToScreen(snapTarget, vp);
@@ -606,6 +684,8 @@ export const MapCanvas2D: React.FC<MapCanvas2DProps> = ({
     profilePoints,
     hoveredProfilePoint,
     contourBBoxPreview,
+    hoveredEdgeInsert,
+    hoveredDeleteVertex,
   ]);
 
   const finalizeRectangle = (start: LonLat, end: LonLat, isSquare: boolean) => {
@@ -697,24 +777,168 @@ export const MapCanvas2D: React.FC<MapCanvas2DProps> = ({
       return;
     }
 
-    if (activeTool === 'edit-vertex' && activeLayerId) {
-      const layer = layers.find((l) => l.id === activeLayerId && l.kind === 'vector');
-      if (layer?.features) {
-        for (const f of layer.features) {
-          const verts: LonLat[] =
-            f.geometry.type === 'Point'
-              ? [f.geometry.coordinates as LonLat]
-              : f.geometry.type === 'LineString'
-                ? (f.geometry.coordinates as LonLat[])
-                : (f.geometry.coordinates as LonLat[][])[0] ?? [];
-          for (let idx = 0; idx < verts.length; idx++) {
-            const [vx, vy] = lonLatToScreen(verts[idx], vp);
-            if (Math.hypot(vx - sx, vy - sy) <= 10) {
-              vertexDragRef.current = { layerId: layer.id, featureId: f.id, vertexIdx: idx };
-              return;
-            }
+    // Helper: editable targets for Move / Add / Delete Vertex tools
+    // Prioritizes currently selected vector features across any visible layer; falls back to active vector layer.
+    const getVertexTargets = (): Array<{ layer: GISLayer; feature: GeoFeature }> => {
+      const targets: Array<{ layer: GISLayer; feature: GeoFeature }> = [];
+      if (selectedFeatureIds.size > 0) {
+        for (const l of layers) {
+          if (!l.visible || l.kind !== 'vector' || !l.features) continue;
+          for (const f of l.features) {
+            if (selectedFeatureIds.has(f.id)) targets.push({ layer: l, feature: f });
           }
         }
+        return targets;
+      }
+      if (activeLayerId) {
+        const layer = layers.find((l) => l.id === activeLayerId && l.visible && l.kind === 'vector');
+        if (layer?.features) {
+          for (const f of layer.features) targets.push({ layer, feature: f });
+        }
+      }
+      return targets;
+    };
+
+    if (activeTool === 'edit-vertex') {
+      const targets = getVertexTargets();
+      for (const { layer, feature: f } of targets) {
+        const rawVerts: LonLat[] =
+          f.geometry.type === 'Point'
+            ? [f.geometry.coordinates as LonLat]
+            : f.geometry.type === 'LineString'
+              ? (f.geometry.coordinates as LonLat[])
+              : (f.geometry.coordinates as LonLat[][])[0] ?? [];
+        const uniqueLen =
+          f.geometry.type === 'Polygon' &&
+          rawVerts.length > 1 &&
+          rawVerts[0][0] === rawVerts[rawVerts.length - 1][0] &&
+          rawVerts[0][1] === rawVerts[rawVerts.length - 1][1]
+            ? rawVerts.length - 1
+            : rawVerts.length;
+        for (let idx = 0; idx < uniqueLen; idx++) {
+          const [vx, vy] = lonLatToScreen(rawVerts[idx], vp);
+          if (Math.hypot(vx - sx, vy - sy) <= 11) {
+            onStartVertexEdit?.();
+            vertexDragRef.current = { layerId: layer.id, featureId: f.id, vertexIdx: idx };
+            return;
+          }
+        }
+      }
+      // Allow clicking another feature to select it for vertex editing
+      const hit = hitTestFeature(sx, sy);
+      if (hit) {
+        onSelectFeatures([hit.feature.id], hit.layer.id);
+      }
+      return;
+    }
+
+    if (activeTool === 'add-vertex') {
+      const targets = getVertexTargets();
+      let bestHit: {
+        layerId: string;
+        featureId: string;
+        insertAfterIdx: number;
+        coord: LonLat;
+        dist: number;
+      } | null = null;
+
+      for (const { layer, feature: f } of targets) {
+        if (f.geometry.type === 'Point') continue;
+        const rawVerts =
+          f.geometry.type === 'LineString'
+            ? (f.geometry.coordinates as LonLat[])
+            : (f.geometry.coordinates as LonLat[][])[0] ?? [];
+        if (rawVerts.length < 2) continue;
+        const isClosedPoly =
+          f.geometry.type === 'Polygon' &&
+          rawVerts[0][0] === rawVerts[rawVerts.length - 1][0] &&
+          rawVerts[0][1] === rawVerts[rawVerts.length - 1][1];
+        const segCount =
+          f.geometry.type === 'Polygon'
+            ? isClosedPoly
+              ? rawVerts.length - 1
+              : rawVerts.length
+            : rawVerts.length - 1;
+
+        for (let i = 0; i < segCount; i++) {
+          const a = rawVerts[i];
+          const b = rawVerts[(i + 1) % rawVerts.length];
+          const [ax, ay] = lonLatToScreen(a, vp);
+          const [bx, by] = lonLatToScreen(b, vp);
+          const dx = bx - ax;
+          const dy = by - ay;
+          const lenSq = dx * dx + dy * dy;
+          if (lenSq < 1) continue;
+          const rawT = ((sx - ax) * dx + (sy - ay) * dy) / lenSq;
+          const clampedT = Math.max(0.04, Math.min(0.96, rawT));
+          const px = ax + clampedT * dx;
+          const py = ay + clampedT * dy;
+          const d = Math.hypot(sx - px, sy - py);
+          if (d <= 18 && (!bestHit || d < bestHit.dist)) {
+            // Snap gently to exact midpoint if clicking near the midpoint '+' marker
+            const midX = (ax + bx) * 0.5;
+            const midY = (ay + by) * 0.5;
+            const useMid = Math.hypot(sx - midX, sy - midY) <= 9;
+            const insertCoord: LonLat = useMid
+              ? [(a[0] + b[0]) * 0.5, (a[1] + b[1]) * 0.5]
+              : screenToLonLat(px, py, vp);
+            bestHit = {
+              layerId: layer.id,
+              featureId: f.id,
+              insertAfterIdx: i,
+              coord: insertCoord,
+              dist: d,
+            };
+          }
+        }
+      }
+
+      if (bestHit) {
+        onInsertFeatureVertex?.(bestHit.layerId, bestHit.featureId, bestHit.insertAfterIdx, bestHit.coord);
+        setHoveredEdgeInsert(null);
+        return;
+      }
+
+      // Clicking a different feature selects it so user can immediately add vertices to it
+      const hit = hitTestFeature(sx, sy);
+      if (hit) {
+        onSelectFeatures([hit.feature.id], hit.layer.id);
+      }
+      return;
+    }
+
+    if (activeTool === 'delete-vertex') {
+      const targets = getVertexTargets();
+      let bestVert: { layerId: string; featureId: string; vertexIdx: number; dist: number } | null = null;
+      for (const { layer, feature: f } of targets) {
+        if (f.geometry.type === 'Point') continue;
+        const rawVerts =
+          f.geometry.type === 'LineString'
+            ? (f.geometry.coordinates as LonLat[])
+            : (f.geometry.coordinates as LonLat[][])[0] ?? [];
+        const uniqueLen =
+          f.geometry.type === 'Polygon' &&
+          rawVerts.length > 1 &&
+          rawVerts[0][0] === rawVerts[rawVerts.length - 1][0] &&
+          rawVerts[0][1] === rawVerts[rawVerts.length - 1][1]
+            ? rawVerts.length - 1
+            : rawVerts.length;
+        for (let idx = 0; idx < uniqueLen; idx++) {
+          const [vx, vy] = lonLatToScreen(rawVerts[idx], vp);
+          const d = Math.hypot(vx - sx, vy - sy);
+          if (d <= 12 && (!bestVert || d < bestVert.dist)) {
+            bestVert = { layerId: layer.id, featureId: f.id, vertexIdx: idx, dist: d };
+          }
+        }
+      }
+      if (bestVert) {
+        onDeleteFeatureVertex?.(bestVert.layerId, bestVert.featureId, bestVert.vertexIdx);
+        setHoveredDeleteVertex(null);
+        return;
+      }
+      const hit = hitTestFeature(sx, sy);
+      if (hit) {
+        onSelectFeatures([hit.feature.id], hit.layer.id);
       }
       return;
     }
@@ -848,6 +1072,142 @@ export const MapCanvas2D: React.FC<MapCanvas2DProps> = ({
     if (vertexDragRef.current) {
       const { layerId, featureId, vertexIdx } = vertexDragRef.current;
       onUpdateFeatureVertex(layerId, featureId, vertexIdx, coord);
+      return;
+    }
+
+    // Live hover targets for Add Vertex & Delete Vertex tools
+    if (activeTool === 'add-vertex' || activeTool === 'delete-vertex') {
+      const targets: Array<{ layer: GISLayer; feature: GeoFeature }> = [];
+      if (selectedFeatureIds.size > 0) {
+        for (const l of layers) {
+          if (!l.visible || l.kind !== 'vector' || !l.features) continue;
+          for (const f of l.features) {
+            if (selectedFeatureIds.has(f.id)) targets.push({ layer: l, feature: f });
+          }
+        }
+      } else if (activeLayerId) {
+        const layer = layers.find((l) => l.id === activeLayerId && l.visible && l.kind === 'vector');
+        if (layer?.features) {
+          for (const f of layer.features) targets.push({ layer, feature: f });
+        }
+      }
+
+      if (activeTool === 'add-vertex') {
+        let best: {
+          layerId: string;
+          featureId: string;
+          insertAfterIdx: number;
+          coord: LonLat;
+          screenPt: [number, number];
+          dist: number;
+        } | null = null;
+        for (const { layer, feature: f } of targets) {
+          if (f.geometry.type === 'Point') continue;
+          const rawVerts =
+            f.geometry.type === 'LineString'
+              ? (f.geometry.coordinates as LonLat[])
+              : (f.geometry.coordinates as LonLat[][])[0] ?? [];
+          if (rawVerts.length < 2) continue;
+          const isClosedPoly =
+            f.geometry.type === 'Polygon' &&
+            rawVerts[0][0] === rawVerts[rawVerts.length - 1][0] &&
+            rawVerts[0][1] === rawVerts[rawVerts.length - 1][1];
+          const segCount =
+            f.geometry.type === 'Polygon'
+              ? isClosedPoly
+                ? rawVerts.length - 1
+                : rawVerts.length
+              : rawVerts.length - 1;
+          for (let i = 0; i < segCount; i++) {
+            const a = rawVerts[i];
+            const b = rawVerts[(i + 1) % rawVerts.length];
+            const [ax, ay] = lonLatToScreen(a, vp);
+            const [bx, by] = lonLatToScreen(b, vp);
+            const dx = bx - ax;
+            const dy = by - ay;
+            const lenSq = dx * dx + dy * dy;
+            if (lenSq < 1) continue;
+            const rawT = ((sx - ax) * dx + (sy - ay) * dy) / lenSq;
+            const clampedT = Math.max(0.04, Math.min(0.96, rawT));
+            const px = ax + clampedT * dx;
+            const py = ay + clampedT * dy;
+            const d = Math.hypot(sx - px, sy - py);
+            if (d <= 18 && (!best || d < best.dist)) {
+              const midX = (ax + bx) * 0.5;
+              const midY = (ay + by) * 0.5;
+              const useMid = Math.hypot(sx - midX, sy - midY) <= 9;
+              const screenPt: [number, number] = useMid ? [midX, midY] : [px, py];
+              const insertCoord: LonLat = useMid
+                ? [(a[0] + b[0]) * 0.5, (a[1] + b[1]) * 0.5]
+                : screenToLonLat(px, py, vp);
+              best = {
+                layerId: layer.id,
+                featureId: f.id,
+                insertAfterIdx: i,
+                coord: insertCoord,
+                screenPt,
+                dist: d,
+              };
+            }
+          }
+        }
+        setHoveredEdgeInsert(
+          best
+            ? {
+                layerId: best.layerId,
+                featureId: best.featureId,
+                insertAfterIdx: best.insertAfterIdx,
+                coord: best.coord,
+                screenPt: best.screenPt,
+              }
+            : null
+        );
+      } else {
+        let bestVert: {
+          layerId: string;
+          featureId: string;
+          vertexIdx: number;
+          screenPt: [number, number];
+          dist: number;
+        } | null = null;
+        for (const { layer, feature: f } of targets) {
+          if (f.geometry.type === 'Point') continue;
+          const rawVerts =
+            f.geometry.type === 'LineString'
+              ? (f.geometry.coordinates as LonLat[])
+              : (f.geometry.coordinates as LonLat[][])[0] ?? [];
+          const uniqueLen =
+            f.geometry.type === 'Polygon' &&
+            rawVerts.length > 1 &&
+            rawVerts[0][0] === rawVerts[rawVerts.length - 1][0] &&
+            rawVerts[0][1] === rawVerts[rawVerts.length - 1][1]
+              ? rawVerts.length - 1
+              : rawVerts.length;
+          for (let idx = 0; idx < uniqueLen; idx++) {
+            const [vx, vy] = lonLatToScreen(rawVerts[idx], vp);
+            const d = Math.hypot(vx - sx, vy - sy);
+            if (d <= 12 && (!bestVert || d < bestVert.dist)) {
+              bestVert = {
+                layerId: layer.id,
+                featureId: f.id,
+                vertexIdx: idx,
+                screenPt: [vx, vy],
+                dist: d,
+              };
+            }
+          }
+        }
+        setHoveredDeleteVertex(
+          bestVert
+            ? {
+                layerId: bestVert.layerId,
+                featureId: bestVert.featureId,
+                vertexIdx: bestVert.vertexIdx,
+                screenPt: bestVert.screenPt,
+              }
+            : null
+        );
+      }
     }
   };
 
@@ -955,7 +1315,9 @@ export const MapCanvas2D: React.FC<MapCanvas2DProps> = ({
     'draw-line': 'Digitize Line — Click vertices, double-click to finish LineString',
     'draw-polygon': 'Digitize Polygon — Click corners, double-click to close Polygon',
     'draw-rectangle': 'Digitize Rectangle — Click and drag (or click two corners); hold Shift for a perfect Square',
-    'edit-vertex': 'Vertex Editor — Drag red square vertex handles on the active vector layer',
+    'edit-vertex': 'Move Vertex — Drag red square handles on the selected feature (or click a feature to select)',
+    'add-vertex': 'Add Vertex — Click any edge or green "+" midpoint on the selected Line/Polygon to insert a vertex',
+    'delete-vertex': 'Delete Vertex — Click any red "×" vertex handle on the selected Line/Polygon to remove it',
     'split-line': 'Split Line — Click any LineString to split it into two segments',
     'measure-distance': 'Measure Distance — Click waypoints to measure, double-click to clear',
     'measure-area': 'Measure Area — Click polygon corners, double-click to clear',

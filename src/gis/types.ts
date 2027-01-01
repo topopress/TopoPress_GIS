@@ -177,6 +177,8 @@ export type MapTool =
   | 'draw-polygon'
   | 'draw-rectangle'
   | 'edit-vertex'
+  | 'add-vertex'
+  | 'delete-vertex'
   | 'split-line'
   | 'measure-distance'
   | 'measure-area'

@@ -498,6 +498,7 @@ export interface RenderMapOptions {
   selectedFeatureIds?: Set<string>;
   activeLayerId?: string | null;
   editVertexMode?: boolean;
+  vertexToolMode?: 'move' | 'add' | 'delete' | null;
   onTileLoaded?: () => void;
   highRes?: boolean;
 }
@@ -602,6 +603,8 @@ export function renderMapScene(
         ctx.imageSmoothingEnabled = true;
         ctx.imageSmoothingQuality = 'high';
 
+        const tileReadyCb = onTileLoaded ?? (() => {});
+
         const drawBestAncestorTile = (
           childZ: number,
           childX: number,
@@ -611,7 +614,7 @@ export function renderMapScene(
           dw: number,
           dh: number,
           requestMissingParent: boolean
-        ): boolean => {
+        ): number | null => {
           let requestedParent = false;
           for (let az = childZ - 1; az >= Math.max(0, childZ - 6); az--) {
             const factor = Math.pow(2, childZ - az);
@@ -627,19 +630,56 @@ export function renderMapScene(
               const subH = imgH / factor;
               try {
                 ctx.drawImage(anc.img, subX, subY, subW, subH, dx, dy, dw, dh);
-                return true;
+                return childZ - az;
               } catch {
-                return false;
+                return null;
               }
             }
             if (requestMissingParent && !requestedParent && (!anc || anc.status === 'loading')) {
               if (!anc) {
-                tileCache.requestTile(urlTemplate, az, ax, ay, offlineMode, () => onTileLoaded?.());
+                tileCache.requestTile(urlTemplate, az, ax, ay, offlineMode, tileReadyCb);
               }
               requestedParent = true;
             }
           }
-          return false;
+          return null;
+        };
+
+        /** Composite already-cached sharp child tiles (z+1 or z+2) when zooming out or while native tile reloads */
+        const drawLoadedChildTiles = (
+          parentZ: number,
+          parentX: number,
+          parentY: number,
+          dx: number,
+          dy: number,
+          dw: number,
+          dh: number
+        ): boolean => {
+          let drewAny = false;
+          for (let dz = 1; dz <= 2; dz++) {
+            const cz = parentZ + dz;
+            if (cz > maxNativeZ) break;
+            const factor = 1 << dz;
+            const subW = dw / factor;
+            const subH = dh / factor;
+            let countAtLevel = 0;
+            for (let oy = 0; oy < factor; oy++) {
+              for (let ox = 0; ox < factor; ox++) {
+                const child = tileCache.getTile(urlTemplate, cz, parentX * factor + ox, parentY * factor + oy);
+                if (child?.status === 'loaded' && child.img) {
+                  try {
+                    ctx.drawImage(child.img, dx + ox * subW, dy + oy * subH, subW + 0.4, subH + 0.4);
+                    countAtLevel++;
+                    drewAny = true;
+                  } catch {
+                    // ignore broken image
+                  }
+                }
+              }
+            }
+            if (countAtLevel === factor * factor) return true;
+          }
+          return drewAny;
         };
 
         for (let ty = minTy; ty <= maxTy; ty++) {
@@ -652,7 +692,7 @@ export function renderMapScene(
               wrappedX,
               ty,
               offlineMode,
-              () => onTileLoaded?.()
+              tileReadyCb
             );
             const sx = (tx * 256 - centerPxZ.x) * scaleDiff + vp.width / 2;
             const sy = (ty * 256 - centerPxZ.y) * scaleDiff + vp.height / 2;
@@ -660,13 +700,24 @@ export function renderMapScene(
             if (entry.status === 'loaded' && entry.img) {
               try {
                 ctx.drawImage(entry.img, sx, sy, drawSize, drawSize);
+                if (entry.lowResFallbackAt) {
+                  drawLoadedChildTiles(z, wrappedX, ty, sx, sy, drawSize, drawSize);
+                }
               } catch {
                 if (!isOverlay) tilesFailed++;
               }
             } else if (entry.status === 'loading') {
-              drawBestAncestorTile(z, wrappedX, ty, sx, sy, drawSize, drawSize, false);
+              const ancDz = drawBestAncestorTile(z, wrappedX, ty, sx, sy, drawSize, drawSize, false);
+              if (entry.degradedImg && (ancDz === null || ancDz >= 4)) {
+                try {
+                  ctx.drawImage(entry.degradedImg, sx, sy, drawSize, drawSize);
+                } catch {
+                  // ignore
+                }
+              }
+              drawLoadedChildTiles(z, wrappedX, ty, sx, sy, drawSize, drawSize);
             } else if (entry.status === 'error') {
-              const drewFallback = drawBestAncestorTile(
+              const ancDz = drawBestAncestorTile(
                 z,
                 wrappedX,
                 ty,
@@ -676,7 +727,17 @@ export function renderMapScene(
                 drawSize,
                 !offlineMode
               );
-              if (!drewFallback && !isOverlay) {
+              let drewDegraded = false;
+              if (entry.degradedImg && (ancDz === null || ancDz >= 4)) {
+                try {
+                  ctx.drawImage(entry.degradedImg, sx, sy, drawSize, drawSize);
+                  drewDegraded = true;
+                } catch {
+                  // ignore
+                }
+              }
+              const drewChildren = drawLoadedChildTiles(z, wrappedX, ty, sx, sy, drawSize, drawSize);
+              if (ancDz === null && !drewDegraded && !drewChildren && !isOverlay) {
                 tilesFailed++;
               }
             }
@@ -826,23 +887,99 @@ export function renderMapScene(
           }
         }
 
-        // Draw vertex handles when vertex editing mode is active on the selected layer
-        if (opts.editVertexMode && opts.activeLayerId === layer.id) {
-          const verts: LonLat[] =
+        // Draw vertex handles when a vertex editing tool (Move / Add / Delete) is active
+        const vertexMode = opts.vertexToolMode ?? (opts.editVertexMode ? 'move' : null);
+        const hasSelection = (opts.selectedFeatureIds?.size ?? 0) > 0;
+        const showVertexHandles =
+          vertexMode !== null &&
+          (hasSelection ? isSelected : opts.activeLayerId === layer.id);
+
+        if (showVertexHandles) {
+          const rawVerts: LonLat[] =
             feature.geometry.type === 'Point'
               ? [feature.geometry.coordinates as LonLat]
               : feature.geometry.type === 'LineString'
                 ? (feature.geometry.coordinates as LonLat[])
                 : (feature.geometry.coordinates as LonLat[][])[0] ?? [];
+          const isClosedPoly =
+            feature.geometry.type === 'Polygon' &&
+            rawVerts.length > 1 &&
+            rawVerts[0][0] === rawVerts[rawVerts.length - 1][0] &&
+            rawVerts[0][1] === rawVerts[rawVerts.length - 1][1];
+          const uniqueVerts = isClosedPoly ? rawVerts.slice(0, -1) : rawVerts;
+
           ctx.setLineDash([]);
-          verts.forEach((v) => {
-            const [vx, vy] = lonLatToScreen(v, vp);
-            ctx.fillStyle = '#ffffff';
-            ctx.strokeStyle = '#ef4444';
-            ctx.lineWidth = 1.5;
-            ctx.fillRect(vx - 3.5, vy - 3.5, 7, 7);
-            ctx.strokeRect(vx - 3.5, vy - 3.5, 7, 7);
-          });
+
+          if (vertexMode === 'add' && feature.geometry.type !== 'Point' && rawVerts.length >= 2) {
+            // Draw midpoint '+' markers on each segment
+            const segCount = feature.geometry.type === 'Polygon' ? uniqueVerts.length : rawVerts.length - 1;
+            for (let s = 0; s < segCount; s++) {
+              const a = uniqueVerts[s];
+              const b = feature.geometry.type === 'Polygon'
+                ? uniqueVerts[(s + 1) % uniqueVerts.length]
+                : rawVerts[s + 1];
+              const [ax, ay] = lonLatToScreen(a, vp);
+              const [bx, by] = lonLatToScreen(b, vp);
+              if (Math.hypot(bx - ax, by - ay) < 18) continue;
+              const mx = (ax + bx) * 0.5;
+              const my = (ay + by) * 0.5;
+              ctx.fillStyle = '#10b981';
+              ctx.strokeStyle = '#ffffff';
+              ctx.lineWidth = 1.5;
+              ctx.beginPath();
+              ctx.arc(mx, my, 5.5, 0, Math.PI * 2);
+              ctx.fill();
+              ctx.stroke();
+
+              ctx.strokeStyle = '#ffffff';
+              ctx.lineWidth = 1.5;
+              ctx.beginPath();
+              ctx.moveTo(mx - 2.8, my);
+              ctx.lineTo(mx + 2.8, my);
+              ctx.moveTo(mx, my - 2.8);
+              ctx.lineTo(mx, my + 2.8);
+              ctx.stroke();
+            }
+
+            // Draw existing vertices as subtle anchor squares
+            uniqueVerts.forEach((v) => {
+              const [vx, vy] = lonLatToScreen(v, vp);
+              ctx.fillStyle = '#ffffff';
+              ctx.strokeStyle = '#059669';
+              ctx.lineWidth = 1.5;
+              ctx.fillRect(vx - 3.5, vy - 3.5, 7, 7);
+              ctx.strokeRect(vx - 3.5, vy - 3.5, 7, 7);
+            });
+          } else if (vertexMode === 'delete') {
+            uniqueVerts.forEach((v) => {
+              const [vx, vy] = lonLatToScreen(v, vp);
+              ctx.fillStyle = '#fff1f2';
+              ctx.strokeStyle = '#e11d48';
+              ctx.lineWidth = 1.75;
+              ctx.beginPath();
+              ctx.arc(vx, vy, 5.5, 0, Math.PI * 2);
+              ctx.fill();
+              ctx.stroke();
+
+              ctx.strokeStyle = '#e11d48';
+              ctx.lineWidth = 1.4;
+              ctx.beginPath();
+              ctx.moveTo(vx - 2.3, vy - 2.3);
+              ctx.lineTo(vx + 2.3, vy + 2.3);
+              ctx.moveTo(vx + 2.3, vy - 2.3);
+              ctx.lineTo(vx - 2.3, vy + 2.3);
+              ctx.stroke();
+            });
+          } else {
+            uniqueVerts.forEach((v) => {
+              const [vx, vy] = lonLatToScreen(v, vp);
+              ctx.fillStyle = '#ffffff';
+              ctx.strokeStyle = '#ef4444';
+              ctx.lineWidth = 1.6;
+              ctx.fillRect(vx - 4, vy - 4, 8, 8);
+              ctx.strokeRect(vx - 4, vy - 4, 8, 8);
+            });
+          }
         }
 
         ctx.restore();
