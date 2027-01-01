@@ -99,6 +99,20 @@ import {
 import { exportLayersToDXF } from './gis/dxfExporter';
 import { TiffImportModal } from './components/TiffImportModal';
 import { inspectTiffFile, type TiffInspectionResult } from './gis/tiffImporter';
+import {
+  VectorElevationGridModal,
+  type VectorGridSessionState,
+} from './components/VectorElevationGridModal';
+import {
+  CropRasterModal,
+  type CropRasterSessionState,
+} from './components/CropRasterModal';
+import {
+  MiningGeologyModal,
+  type MiningModalSessionState,
+  type MiningTabId,
+} from './components/MiningGeologyModal';
+import type { DrillholeDataset } from './gis/miningGeology';
 
 const SETTINGS_STORAGE_KEY = 'topopress-gis-settings-v1';
 
@@ -178,8 +192,18 @@ export default function App() {
   const [compareSessionEntries, setCompareSessionEntries] = useState<CompareSessionEntry[]>([]);
   const [showRasterCalcModal, setShowRasterCalcModal] = useState(false);
   const [rasterCalcSession, setRasterCalcSession] = useState<RasterCalcSessionState | null>(null);
+  const [showVectorGridModal, setShowVectorGridModal] = useState(false);
+  const [vectorGridInitialIds, setVectorGridInitialIds] = useState<string[] | null>(null);
+  const [vectorGridSession, setVectorGridSession] = useState<VectorGridSessionState | null>(null);
+  const [showCropRasterModal, setShowCropRasterModal] = useState(false);
+  const [cropRasterInitialLayerId, setCropRasterInitialLayerId] = useState<string | null>(null);
+  const [cropRasterSession, setCropRasterSession] = useState<CropRasterSessionState | null>(null);
+  const [miningDataset, setMiningDataset] = useState<DrillholeDataset | null>(null);
+  const [showMiningModal, setShowMiningModal] = useState(false);
+  const [miningInitialTab, setMiningInitialTab] = useState<MiningTabId>('drillholes');
+  const [miningSession, setMiningSession] = useState<MiningModalSessionState | null>(null);
   const [cropDrawReturnTo, setCropDrawReturnTo] = useState<
-    'compare' | 'contour' | 'export' | 'raster-calc' | null
+    'compare' | 'contour' | 'export' | 'raster-calc' | 'vector-grid' | 'crop-raster' | 'mining-geology' | null
   >(null);
   const [exportReturnFormat, setExportReturnFormat] = useState<ExportFormatId>('jpg-jgw');
   const [pendingCropMaskId, setPendingCropMaskId] = useState<string | null>(null);
@@ -393,10 +417,18 @@ export default function App() {
 
   const handleDeleteLayer = (id: string) => {
     const doomed = layers.find((l) => l.id === id);
-    if (doomed?.mbtiles) {
+    if (
+      doomed?.mbtiles &&
+      !layers.some((l) => l.id !== id && l.mbtiles?.archiveId === doomed.mbtiles!.archiveId)
+    ) {
       releaseLocalMBTilesArchive(doomed.mbtiles.archiveId);
     }
-    if (doomed?.georeferencedImage?.imageUrl) {
+    if (
+      doomed?.georeferencedImage?.imageUrl &&
+      !layers.some(
+        (l) => l.id !== id && l.georeferencedImage?.imageUrl === doomed.georeferencedImage!.imageUrl
+      )
+    ) {
       URL.revokeObjectURL(doomed.georeferencedImage.imageUrl);
     }
     commitLayers((prev) => prev.filter((l) => l.id !== id));
@@ -408,6 +440,45 @@ export default function App() {
       return next;
     });
     notify('Removed layer');
+  };
+
+  const handleClearLayerCropMask = (id: string) => {
+    const target = layers.find((l) => l.id === id);
+    if (!target || !target.cropMask) return;
+    let restoredBounds: BBox | undefined;
+    if (target.metadata?.['Uncropped Bounds']) {
+      try {
+        restoredBounds = JSON.parse(target.metadata['Uncropped Bounds']) as BBox;
+      } catch {
+        restoredBounds = undefined;
+      }
+    } else if (target.elevationGrid) {
+      restoredBounds = target.elevationGrid.bbox;
+    } else if (target.georeferencedImage) {
+      restoredBounds = target.georeferencedImage.bbox;
+    } else if (target.mbtiles) {
+      restoredBounds = target.mbtiles.bounds;
+    }
+
+    const nextMeta = { ...(target.metadata ?? {}) };
+    delete nextMeta['Crop Polygon'];
+    delete nextMeta['Crop Mode'];
+    delete nextMeta['Uncropped Bounds'];
+
+    commitLayers((prev) =>
+      prev.map((l) =>
+        l.id === id
+          ? {
+              ...l,
+              cropMask: undefined,
+              cropInvert: undefined,
+              bounds: restoredBounds,
+              metadata: nextMeta,
+            }
+          : l
+      )
+    );
+    notify(`Cleared crop mask from "${target.name}"`);
   };
 
   const fitToBBox = useCallback((bb: BBox) => {
@@ -597,6 +668,12 @@ export default function App() {
         setShowContourModal(true);
       } else if (returnTarget === 'raster-calc') {
         setShowRasterCalcModal(true);
+      } else if (returnTarget === 'vector-grid') {
+        setShowVectorGridModal(true);
+      } else if (returnTarget === 'crop-raster') {
+        setShowCropRasterModal(true);
+      } else if (returnTarget === 'mining-geology') {
+        setShowMiningModal(true);
       } else {
         setExportModalTab('formats');
       }
@@ -1263,13 +1340,14 @@ export default function App() {
       const filename = `${projectSlugFromName(cleanName)}.topopress-project.json`;
       const payload = {
         app: 'TopoPress GIS',
-        version: '1.0',
+        version: '1.1',
         projectName: cleanName,
         crs: settings.defaultCrs,
         center,
         zoom,
         layers,
         bookmarks,
+        miningDataset,
       };
       setProjectName(cleanName);
       if (cleanName.toLowerCase() !== 'untitled project') {
@@ -1281,8 +1359,14 @@ export default function App() {
       );
       notify(`Saved project "${cleanName}" (${filename})`);
     },
-    [bookmarks, center, layers, notify, settings.defaultCrs, zoom]
+    [bookmarks, center, layers, miningDataset, notify, settings.defaultCrs, zoom]
   );
+
+  const openMiningTab = useCallback((tab: MiningTabId) => {
+    setMiningInitialTab(tab);
+    setMiningSession((prev) => (prev ? { ...prev, activeTab: tab } : null));
+    setShowMiningModal(true);
+  }, []);
 
   const handleSaveProjectClick = useCallback(
     (forcePrompt = false) => {
@@ -1330,6 +1414,12 @@ export default function App() {
           if (Array.isArray(data.center)) setCenter(data.center);
           if (typeof data.zoom === 'number') setZoom(data.zoom);
           if (Array.isArray(data.bookmarks)) setBookmarks(data.bookmarks);
+          if (data.miningDataset && Array.isArray(data.miningDataset.collars)) {
+            setMiningDataset(data.miningDataset as DrillholeDataset);
+          } else {
+            setMiningDataset(null);
+          }
+          setMiningSession(null);
           notify(`Opened project "${data.projectName ?? file.name}"`);
         }
       } catch {
@@ -1636,6 +1726,7 @@ export default function App() {
         case 'tool-draw-point': setActiveTool('draw-point'); break;
         case 'tool-draw-line': setActiveTool('draw-line'); break;
         case 'tool-draw-poly': setActiveTool('draw-polygon'); break;
+        case 'tool-draw-rect': setActiveTool('draw-rectangle'); break;
         case 'edit-undo': handleUndo(); break;
         case 'edit-redo': handleRedo(); break;
         case 'view-3d':
@@ -1684,6 +1775,8 @@ export default function App() {
             setCenter(DEFAULT_MAP_CENTER);
             setZoom(DEFAULT_MAP_ZOOM);
             setSelectedFeatureIds(new Set());
+            setMiningDataset(null);
+            setMiningSession(null);
             notify('Started new empty project');
           },
         },
@@ -1810,6 +1903,12 @@ export default function App() {
         { id: 'v-point', label: 'Digitize Point', shortcut: 'P', onClick: () => setActiveTool('draw-point') },
         { id: 'v-line', label: 'Digitize LineString', shortcut: 'E', onClick: () => setActiveTool('draw-line') },
         { id: 'v-poly', label: 'Digitize Polygon', shortcut: 'G', onClick: () => setActiveTool('draw-polygon') },
+        {
+          id: 'v-rect',
+          label: 'Digitize Rectangle / Square (Shift)',
+          shortcut: 'R',
+          onClick: () => setActiveTool('draw-rectangle'),
+        },
         { id: 'div-vec1', label: '', divider: true },
         {
           id: 'v-buf',
@@ -1830,6 +1929,17 @@ export default function App() {
           id: 'r-calculator',
           label: 'Raster Calculator...',
           onClick: () => setShowRasterCalcModal(true),
+        },
+        {
+          id: 'r-crop-polygon',
+          label: 'Crop Raster Layer by Polygon...',
+          onClick: () => {
+            setCropRasterSession(null);
+            setCropRasterInitialLayerId(
+              activeLayer && activeLayer.kind !== 'vector' ? activeLayer.id : null
+            );
+            setShowCropRasterModal(true);
+          },
         },
         { id: 'div-r0', label: '', divider: true },
         {
@@ -1898,6 +2008,14 @@ export default function App() {
         },
         { id: 'div-r1', label: '', divider: true },
         {
+          id: 'r-vector-grid',
+          label: 'Create Elevation Grid from 3D Vectors...',
+          onClick: () => {
+            setVectorGridInitialIds(null);
+            setShowVectorGridModal(true);
+          },
+        },
+        {
           id: 'r-compare-dems',
           label: 'Terrain Comparison (Multi-DEM Min / Max / Diff)...',
           onClick: () => setShowTerrainCompareModal(true),
@@ -1920,6 +2038,14 @@ export default function App() {
       id: 'terrain',
       label: 'Terrain',
       items: [
+        {
+          id: 't-vector-grid',
+          label: 'Create Elevation Grid from 3D Vectors...',
+          onClick: () => {
+            setVectorGridInitialIds(null);
+            setShowVectorGridModal(true);
+          },
+        },
         {
           id: 't-compare-dems',
           label: 'Terrain Comparison (Multi-DEM Min / Max Grid)...',
@@ -1952,6 +2078,38 @@ export default function App() {
         { id: 'div-t1', label: '', divider: true },
         { id: 't-3d', label: 'Open 3D Terrain View', shortcut: '3', onClick: () => setViewportMode('3d') },
         { id: 't-split', label: 'Open 2D + 3D Split View', onClick: () => setViewportMode('split') },
+      ],
+    },
+    {
+      id: 'mining',
+      label: 'Mining',
+      items: [
+        {
+          id: 'mn-drillholes',
+          label: 'Drillhole Manager & Import (CSV / Collars / Assays)...',
+          onClick: () => openMiningTab('drillholes'),
+        },
+        {
+          id: 'mn-grids',
+          label: 'Strata & Quality Attribute Grids (StrataCalc)...',
+          onClick: () => openMiningTab('grids'),
+        },
+        {
+          id: 'mn-xsec',
+          label: 'Stratigraphic Cross-Section & Fence Diagram...',
+          onClick: () => openMiningTab('cross-section'),
+        },
+        { id: 'div-mn1', label: '', divider: true },
+        {
+          id: 'mn-reserves',
+          label: 'Multi-Seam Reserves & Strip Ratio Calculator...',
+          onClick: () => openMiningTab('reserves'),
+        },
+        {
+          id: 'mn-planning',
+          label: 'Surface Pit, Underground Pillars & Timing Schedule...',
+          onClick: () => openMiningTab('planning'),
+        },
       ],
     },
     {
@@ -2067,6 +2225,7 @@ export default function App() {
           setShowContourModal(true);
         }}
         onOpenTerrainCompare={() => setShowTerrainCompareModal(true)}
+        onOpenMiningWorkbench={() => openMiningTab('drillholes')}
         onOpenPrintComposer={() => setShowPrintModal(true)}
         onOpenExportDialog={() => setExportModalTab('formats')}
         onOpenWebViewer={() =>
@@ -2108,6 +2267,17 @@ export default function App() {
                 setContourSourceLayerId(id);
                 setShowContourModal(true);
               }}
+              onCreateElevationGridFromLayers={(ids) => {
+                setVectorGridSession(null);
+                setVectorGridInitialIds(ids);
+                setShowVectorGridModal(true);
+              }}
+              onCropRasterLayer={(id) => {
+                setCropRasterSession(null);
+                setCropRasterInitialLayerId(id);
+                setShowCropRasterModal(true);
+              }}
+              onClearLayerCropMask={handleClearLayerCropMask}
               onOpenAttributeTable={(id) => {
                 setAttributeLayerId(id);
                 setActiveLayerId(id);
@@ -2679,10 +2849,155 @@ export default function App() {
         />
       )}
 
+      {showVectorGridModal && (
+        <VectorElevationGridModal
+          layers={layers}
+          panelSelectedLayerIds={selectedLayerIds}
+          selectedFeatureIds={selectedFeatureIds}
+          currentViewBBox={currentViewBBox}
+          units={settings.units}
+          initialLayerIds={vectorGridInitialIds}
+          initialCropMaskId={pendingCropMaskId}
+          persistedSession={vectorGridSession}
+          onPersistSession={setVectorGridSession}
+          onRequestDrawCropPolygon={() => {
+            setShowVectorGridModal(false);
+            setCropDrawReturnTo('vector-grid');
+            setViewportMode((m) => (m === '3d' ? '2d' : m));
+            setActiveTool('draw-polygon');
+            notify(
+              'Click vertices on the 2D map to draw your Elevation Grid crop polygon, then double-click to finish'
+            );
+          }}
+          onCreatedLayers={(newLayers, zoomBBox, summary) => {
+            if (newLayers.length === 0) return;
+            commitLayers((prev) => [...newLayers, ...prev]);
+            setActiveLayerId(newLayers[newLayers.length - 1].id);
+            if (zoomBBox) {
+              fitToBBox(zoomBBox);
+            }
+            notify(summary);
+            setShowVectorGridModal(false);
+            setPendingCropMaskId(null);
+            setVectorGridInitialIds(null);
+          }}
+          onClose={() => {
+            setShowVectorGridModal(false);
+            setPendingCropMaskId(null);
+            setVectorGridInitialIds(null);
+          }}
+        />
+      )}
+
+      {showCropRasterModal && (
+        <CropRasterModal
+          layers={layers}
+          activeLayerId={activeLayerId}
+          selectedFeatureIds={selectedFeatureIds}
+          units={settings.units}
+          initialSourceLayerId={cropRasterInitialLayerId}
+          initialCropMaskId={pendingCropMaskId}
+          persistedSession={cropRasterSession}
+          onPersistSession={setCropRasterSession}
+          onRequestDrawCropPolygon={() => {
+            setShowCropRasterModal(false);
+            setCropDrawReturnTo('crop-raster');
+            setViewportMode((m) => (m === '3d' ? '2d' : m));
+            setActiveTool('draw-polygon');
+            notify(
+              'Click vertices on the 2D map to draw your raster crop polygon, then double-click to finish'
+            );
+          }}
+          onApplyCroppedLayer={(result, opts) => {
+            if (opts.outputMode === 'in-place') {
+              commitLayers((prev) =>
+                prev.map((l) => (l.id === opts.sourceLayerId ? result.layer : l))
+              );
+            } else {
+              commitLayers((prev) => {
+                const idx = prev.findIndex((l) => l.id === opts.sourceLayerId);
+                const updated = opts.hideOriginal
+                  ? prev.map((l) => (l.id === opts.sourceLayerId ? { ...l, visible: false } : l))
+                  : [...prev];
+                if (idx >= 0) {
+                  updated.splice(idx, 0, result.layer);
+                  return updated;
+                }
+                return [result.layer, ...updated];
+              });
+            }
+            setActiveLayerId(result.layer.id);
+            if (opts.zoomToCropped && result.zoomBBox) {
+              fitToBBox(result.zoomBBox);
+            }
+            notify(result.summary);
+            setShowCropRasterModal(false);
+            setPendingCropMaskId(null);
+            setCropRasterInitialLayerId(null);
+            setCropRasterSession(null);
+          }}
+          onClose={() => {
+            setShowCropRasterModal(false);
+            setPendingCropMaskId(null);
+            setCropRasterInitialLayerId(null);
+          }}
+        />
+      )}
+
+      {showMiningModal && (
+        <MiningGeologyModal
+          layers={layers}
+          selectedFeatureIds={selectedFeatureIds}
+          mapCenter={center}
+          projectCrs={settings.defaultCrs}
+          customCrsList={customCrsList}
+          units={settings.units}
+          dataset={miningDataset}
+          initialTab={miningInitialTab}
+          initialCropMaskId={pendingCropMaskId}
+          persistedSession={miningSession}
+          onPersistSession={setMiningSession}
+          onDatasetChange={(next) => {
+            setMiningDataset(next);
+          }}
+          onRequestDrawCropPolygon={(returnTab) => {
+            setMiningInitialTab(returnTab);
+            setMiningSession((prev) => (prev ? { ...prev, activeTab: returnTab } : null));
+            setShowMiningModal(false);
+            setCropDrawReturnTo('mining-geology');
+            setViewportMode((m) => (m === '3d' ? '2d' : m));
+            setActiveTool('draw-polygon');
+            notify(
+              'Click vertices on the 2D map to draw your mine permit / reserve boundary polygon, then double-click to finish'
+            );
+          }}
+          onAddLayers={(newLayers, zoomBBox, summary) => {
+            if (newLayers.length === 0) return;
+            commitLayers((prev) => [...newLayers, ...prev]);
+            setActiveLayerId(newLayers[0].id);
+            if (zoomBBox) {
+              fitToBBox(zoomBBox);
+            }
+            if (summary) {
+              notify(summary);
+            }
+          }}
+          onClose={() => {
+            setShowMiningModal(false);
+            setPendingCropMaskId(null);
+          }}
+        />
+      )}
+
       {showOnlineModal && (
         <OnlineLayersModal
           onAddLayer={(layer) => {
-            commitLayers((prev) => [...prev.slice(0, Math.max(0, prev.length - 1)), layer, ...prev.slice(-1)]);
+            const isLabelsOverlay = layer.metadata?.fallbackStyle === 'labels-overlay';
+            commitLayers((prev) =>
+              isLabelsOverlay
+                ? [layer, ...prev]
+                : [...prev.slice(0, Math.max(0, prev.length - 1)), layer, ...prev.slice(-1)]
+            );
             setActiveLayerId(layer.id);
             notify(`Added online layer "${layer.name}"`);
           }}

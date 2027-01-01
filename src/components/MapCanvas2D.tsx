@@ -104,6 +104,13 @@ export const MapCanvas2D: React.FC<MapCanvas2DProps> = ({
   const [cursorLonLat, setCursorLonLat] = useState<LonLat | null>(null);
   const [snapTarget, setSnapTarget] = useState<LonLat | null>(null);
   const [dragBox, setDragBox] = useState<[LonLat, LonLat] | null>(null);
+  const [rectDraft, setRectDraft] = useState<{
+    start: LonLat;
+    rawEnd: LonLat;
+    isSquare: boolean;
+    dragged: boolean;
+    clickMode: boolean;
+  } | null>(null);
   const [isMiddlePanning, setIsMiddlePanning] = useState(false);
 
   const panStartRef = useRef<{ x: number; y: number; startCenter: LonLat } | null>(null);
@@ -113,7 +120,32 @@ export const MapCanvas2D: React.FC<MapCanvas2DProps> = ({
   useEffect(() => {
     setSketchPts([]);
     setDragBox(null);
+    setRectDraft(null);
   }, [activeTool]);
+
+  // Live Shift constraint toggle and Escape cancel while sketching rectangles or polygons
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Shift') {
+        setRectDraft((prev) => (prev && !prev.isSquare ? { ...prev, isSquare: true } : prev));
+      } else if (e.key === 'Escape') {
+        setRectDraft(null);
+        setSketchPts([]);
+        setDragBox(null);
+      }
+    };
+    const onKeyUp = (e: KeyboardEvent) => {
+      if (e.key === 'Shift') {
+        setRectDraft((prev) => (prev && prev.isSquare ? { ...prev, isSquare: false } : prev));
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    window.addEventListener('keyup', onKeyUp);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('keyup', onKeyUp);
+    };
+  }, []);
 
   // Observe container resize
   useEffect(() => {
@@ -131,6 +163,24 @@ export const MapCanvas2D: React.FC<MapCanvas2DProps> = ({
   }, []);
 
   const vp: MapViewportState = { center, zoom, width: size.width, height: size.height };
+
+  // Constrain opposite rectangle corner to a true 1:1 square in Web Mercator space when Shift is held
+  const resolveRectOppositeCorner = (
+    start: LonLat,
+    rawEnd: LonLat,
+    isSquare: boolean
+  ): LonLat => {
+    if (!isSquare) return rawEnd;
+    const [x0, y0] = lonLatToScreen(start, vp);
+    const [x1, y1] = lonLatToScreen(rawEnd, vp);
+    const dx = x1 - x0;
+    const dy = y1 - y0;
+    const side = Math.max(Math.abs(dx), Math.abs(dy));
+    if (side < 1e-6) return rawEnd;
+    const sx2 = x0 + (dx >= 0 ? side : -side);
+    const sy2 = y0 + (dy >= 0 ? side : -side);
+    return screenToLonLat(sx2, sy2, vp);
+  };
 
   // Find nearest vertex across visible vector layers for snapping
   const findSnapCoordinate = useCallback(
@@ -395,6 +445,73 @@ export const MapCanvas2D: React.FC<MapCanvas2DProps> = ({
       ctx.restore();
     }
 
+    // Draw live rectangle / square digitizing preview
+    if (rectDraft) {
+      const end = resolveRectOppositeCorner(rectDraft.start, rectDraft.rawEnd, rectDraft.isSquare);
+      const minLon = Math.min(rectDraft.start[0], end[0]);
+      const maxLon = Math.max(rectDraft.start[0], end[0]);
+      const minLat = Math.min(rectDraft.start[1], end[1]);
+      const maxLat = Math.max(rectDraft.start[1], end[1]);
+      const nw: LonLat = [minLon, maxLat];
+      const ne: LonLat = [maxLon, maxLat];
+      const se: LonLat = [maxLon, minLat];
+      const sw: LonLat = [minLon, minLat];
+
+      const [rx0, ry0] = lonLatToScreen(nw, vp);
+      const [rx1, ry1] = lonLatToScreen(se, vp);
+      const rw = rx1 - rx0;
+      const rh = ry1 - ry0;
+
+      ctx.save();
+      ctx.fillStyle = rectDraft.isSquare
+        ? 'rgba(14, 165, 233, 0.2)'
+        : 'rgba(16, 185, 129, 0.2)';
+      ctx.strokeStyle = rectDraft.isSquare ? '#0ea5e9' : '#10b981';
+      ctx.lineWidth = 2;
+      ctx.setLineDash([6, 4]);
+      ctx.fillRect(rx0, ry0, rw, rh);
+      ctx.strokeRect(rx0, ry0, rw, rh);
+
+      // Corner handles
+      ctx.setLineDash([]);
+      const cornerCoords: Array<[number, number]> = [
+        [rx0, ry0],
+        [rx1, ry0],
+        [rx1, ry1],
+        [rx0, ry1],
+      ];
+      for (const [cx, cy] of cornerCoords) {
+        ctx.fillStyle = '#ffffff';
+        ctx.strokeStyle = rectDraft.isSquare ? '#0284c7' : '#0f766e';
+        ctx.lineWidth = 1.8;
+        ctx.beginPath();
+        ctx.arc(cx, cy, 4, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+      }
+
+      // Live W × H + Area readout next to dragged corner
+      if (Math.abs(rw) >= 3 && Math.abs(rh) >= 3) {
+        const [ex, ey] = lonLatToScreen(end, vp);
+        const wM = polylineLengthM([nw, ne]);
+        const hM = polylineLengthM([nw, sw]);
+        const areaSqM = polygonAreaSqM([nw, ne, se, sw, nw]);
+        const label = `${rectDraft.isSquare ? 'Square' : 'Rect'}: ${formatDistance(wM, units)} × ${formatDistance(hM, units)} · ${formatArea(areaSqM, units)}`;
+        ctx.font = '600 11px "IBM Plex Mono", monospace';
+        const tw = ctx.measureText(label).width + 14;
+        const bx = Math.min(vp.width - tw - 8, Math.max(8, ex + 12));
+        const by = Math.max(28, ey - 24);
+        ctx.fillStyle = 'rgba(15, 23, 42, 0.92)';
+        ctx.fillRect(bx, by, tw, 22);
+        ctx.strokeStyle = rectDraft.isSquare ? '#38bdf8' : '#10b981';
+        ctx.lineWidth = 1;
+        ctx.strokeRect(bx, by, tw, 22);
+        ctx.fillStyle = '#f8fafc';
+        ctx.fillText(label, bx + 7, by + 15);
+      }
+      ctx.restore();
+    }
+
     // Draw live sketching / measuring rubber-band geometry
     if (sketchPts.length > 0) {
       const pts = cursorLonLat ? [...sketchPts, cursorLonLat] : sketchPts;
@@ -484,11 +601,55 @@ export const MapCanvas2D: React.FC<MapCanvas2DProps> = ({
     cursorLonLat,
     snapTarget,
     dragBox,
+    rectDraft,
     profileLine,
     profilePoints,
     hoveredProfilePoint,
     contourBBoxPreview,
   ]);
+
+  const finalizeRectangle = (start: LonLat, end: LonLat, isSquare: boolean) => {
+    const [x0, y0] = lonLatToScreen(start, vp);
+    const [x1, y1] = lonLatToScreen(end, vp);
+    if (Math.abs(x1 - x0) < 3 || Math.abs(y1 - y0) < 3) return;
+
+    const minLon = Math.min(start[0], end[0]);
+    const maxLon = Math.max(start[0], end[0]);
+    const minLat = Math.min(start[1], end[1]);
+    const maxLat = Math.max(start[1], end[1]);
+
+    const nw: LonLat = [minLon, maxLat];
+    const ne: LonLat = [maxLon, maxLat];
+    const se: LonLat = [maxLon, minLat];
+    const sw: LonLat = [minLon, minLat];
+    const closed: LonLat[] = [nw, ne, se, sw, nw];
+
+    const targetLayer =
+      layers.find((l) => l.id === activeLayerId && l.kind === 'vector' && l.geometryType === 'Polygon') ??
+      layers.find((l) => l.kind === 'vector' && l.geometryType === 'Polygon');
+    const count = (targetLayer?.features?.length ?? 0) + 1;
+
+    const widthM = polylineLengthM([nw, ne]);
+    const heightM = polylineLengthM([nw, sw]);
+    const widthAttr = distanceAttributeForUnits(widthM, units, 'width');
+    const heightAttr = distanceAttributeForUnits(heightM, units, 'height');
+    const areaAttr = areaAttributeForUnits(polygonAreaSqM(closed), units);
+    const perimAttr = distanceAttributeForUnits(polylineLengthM(closed), units, 'perimeter');
+
+    onAddFeature(targetLayer?.id ?? '', {
+      id: `rc-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      geometry: { type: 'Polygon', coordinates: [closed] },
+      properties: {
+        id: `${isSquare ? 'SQ' : 'RC'}-${String(count).padStart(2, '0')}`,
+        name: `${isSquare ? 'Square' : 'Rectangle'} ${count}`,
+        shape: isSquare ? 'Square' : 'Rectangle',
+        [widthAttr.key]: widthAttr.value,
+        [heightAttr.key]: heightAttr.value,
+        [areaAttr.key]: areaAttr.value,
+        [perimAttr.key]: perimAttr.value,
+      },
+    });
+  };
 
   const getLocalCoords = (e: React.MouseEvent): { sx: number; sy: number; lonLat: LonLat } => {
     const rect = canvasRef.current!.getBoundingClientRect();
@@ -516,6 +677,23 @@ export const MapCanvas2D: React.FC<MapCanvas2DProps> = ({
 
     if (activeTool === 'contour-bbox') {
       setDragBox([coord, coord]);
+      return;
+    }
+
+    if (activeTool === 'draw-rectangle') {
+      if (rectDraft && rectDraft.clickMode) {
+        const end = resolveRectOppositeCorner(rectDraft.start, coord, e.shiftKey);
+        setRectDraft(null);
+        finalizeRectangle(rectDraft.start, end, e.shiftKey);
+      } else {
+        setRectDraft({
+          start: coord,
+          rawEnd: coord,
+          isSquare: e.shiftKey,
+          dragged: false,
+          clickMode: false,
+        });
+      }
       return;
     }
 
@@ -655,6 +833,18 @@ export const MapCanvas2D: React.FC<MapCanvas2DProps> = ({
       return;
     }
 
+    if (rectDraft) {
+      const [x0, y0] = lonLatToScreen(rectDraft.start, vp);
+      const dragged = rectDraft.dragged || Math.hypot(sx - x0, sy - y0) > 4;
+      setRectDraft({
+        ...rectDraft,
+        rawEnd: coord,
+        isSquare: e.shiftKey,
+        dragged,
+      });
+      return;
+    }
+
     if (vertexDragRef.current) {
       const { layerId, featureId, vertexIdx } = vertexDragRef.current;
       onUpdateFeatureVertex(layerId, featureId, vertexIdx, coord);
@@ -668,6 +858,15 @@ export const MapCanvas2D: React.FC<MapCanvas2DProps> = ({
     vertexDragRef.current = null;
     if (finishedDrag) {
       onFinishVertexEdit?.(finishedDrag.layerId, finishedDrag.featureId);
+    }
+    if (rectDraft && !rectDraft.clickMode) {
+      if (rectDraft.dragged) {
+        const end = resolveRectOppositeCorner(rectDraft.start, rectDraft.rawEnd, rectDraft.isSquare);
+        setRectDraft(null);
+        finalizeRectangle(rectDraft.start, end, rectDraft.isSquare);
+      } else {
+        setRectDraft((prev) => (prev ? { ...prev, clickMode: true } : null));
+      }
     }
     if (dragBox) {
       const bbox: BBox = {
@@ -755,6 +954,7 @@ export const MapCanvas2D: React.FC<MapCanvas2DProps> = ({
     'draw-point': 'Digitize Point — Click map to place point (elevation sampled from USGS 1m DEM)',
     'draw-line': 'Digitize Line — Click vertices, double-click to finish LineString',
     'draw-polygon': 'Digitize Polygon — Click corners, double-click to close Polygon',
+    'draw-rectangle': 'Digitize Rectangle — Click and drag (or click two corners); hold Shift for a perfect Square',
     'edit-vertex': 'Vertex Editor — Drag red square vertex handles on the active vector layer',
     'split-line': 'Split Line — Click any LineString to split it into two segments',
     'measure-distance': 'Measure Distance — Click waypoints to measure, double-click to clear',

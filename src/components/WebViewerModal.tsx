@@ -269,7 +269,9 @@ export const WebViewerModal: React.FC<WebViewerModalProps> = ({ initialManifest,
                 onChange={(e) => setBasemapId(e.target.value)}
                 className="w-full px-2 py-1.5 rounded bg-slate-50 dark:bg-slate-900 border border-slate-300 dark:border-slate-700"
               >
-                {ONLINE_LAYER_CATALOG.filter((b) => b.kind === 'xyz').map((b) => (
+                {ONLINE_LAYER_CATALOG.filter(
+                  (b) => b.kind === 'xyz' && b.fallbackStyle !== 'labels-overlay'
+                ).map((b) => (
                   <option key={b.id} value={b.id}>
                     {b.name}
                   </option>

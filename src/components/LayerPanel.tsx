@@ -5,6 +5,7 @@ import {
   Eye,
   EyeOff,
   Globe,
+  Grid3x3,
   GripVertical,
   Image as ImageIcon,
   Layers,
@@ -14,6 +15,8 @@ import {
   PanelLeftClose,
   Pencil,
   Plus,
+  RotateCcw,
+  Scissors,
   Search,
   Sliders,
   Table2,
@@ -50,6 +53,9 @@ interface LayerPanelProps {
   onExportLayer: (id: string, format: LayerExportFormat) => void;
   onExportMultipleLayers: (ids: string[], format: 'kmz' | 'gpkg' | 'dxf' | 'kml' | 'geojson' | 'csv-wkt' | 'dialog') => void;
   onGenerateContoursFromDEM?: (id: string) => void;
+  onCreateElevationGridFromLayers?: (ids: string[]) => void;
+  onCropRasterLayer?: (id: string) => void;
+  onClearLayerCropMask?: (id: string) => void;
   onOpenAttributeTable: (id: string) => void;
   onOpenOnlineCatalog: () => void;
   onImportFile: () => void;
@@ -81,6 +87,9 @@ export const LayerPanel: React.FC<LayerPanelProps> = ({
   onExportLayer,
   onExportMultipleLayers,
   onGenerateContoursFromDEM,
+  onCreateElevationGridFromLayers,
+  onCropRasterLayer,
+  onClearLayerCropMask,
   onOpenAttributeTable,
   onOpenOnlineCatalog,
   onImportFile,
@@ -477,6 +486,14 @@ export const LayerPanel: React.FC<LayerPanelProps> = ({
                       </span>
                     </>
                   )}
+                  {layer.cropMask && (
+                    <>
+                      <span aria-hidden="true">·</span>
+                      <span className="text-emerald-600 dark:text-emerald-400 font-semibold">
+                        {layer.cropInvert ? 'Cutout' : 'Cropped'}
+                      </span>
+                    </>
+                  )}
                 </div>
               </div>
             );
@@ -573,6 +590,18 @@ export const LayerPanel: React.FC<LayerPanelProps> = ({
                   CSV / WKT
                 </button>
               </div>
+              {onCreateElevationGridFromLayers && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    onCreateElevationGridFromLayers(selectedVectorLayers.map((l) => l.id))
+                  }
+                  className="w-full px-2 py-1 text-[11px] font-semibold rounded border border-amber-500/50 bg-amber-500/15 hover:bg-amber-500/25 text-amber-800 dark:text-amber-300 flex items-center justify-center gap-1.5 transition-colors"
+                >
+                  <Grid3x3 className="w-3.5 h-3.5 shrink-0" />
+                  <span>Create Elevation Grid ({selectedVectorLayers.length} Layers)...</span>
+                </button>
+              )}
             </>
           ) : (
             <div className="text-[10.5px] text-slate-600 dark:text-slate-400">
@@ -689,17 +718,32 @@ export const LayerPanel: React.FC<LayerPanelProps> = ({
               </button>
 
               {contextLayer.kind === 'vector' && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    onOpenAttributeTable(contextLayer.id);
-                    setContextMenu(null);
-                  }}
-                  className="w-full px-3 py-1.5 flex items-center gap-2 text-left hover:bg-emerald-600 hover:text-white transition-colors"
-                >
-                  <Table2 className="w-3.5 h-3.5 shrink-0" />
-                  <span>Open Attribute Table</span>
-                </button>
+                <>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onOpenAttributeTable(contextLayer.id);
+                      setContextMenu(null);
+                    }}
+                    className="w-full px-3 py-1.5 flex items-center gap-2 text-left hover:bg-emerald-600 hover:text-white transition-colors"
+                  >
+                    <Table2 className="w-3.5 h-3.5 shrink-0" />
+                    <span>Open Attribute Table</span>
+                  </button>
+                  {onCreateElevationGridFromLayers && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        onCreateElevationGridFromLayers([contextLayer.id]);
+                        setContextMenu(null);
+                      }}
+                      className="w-full px-3 py-1.5 flex items-center gap-2 text-left hover:bg-emerald-600 hover:text-white transition-colors"
+                    >
+                      <Grid3x3 className="w-3.5 h-3.5 shrink-0 text-amber-500" />
+                      <span>Create Elevation Grid...</span>
+                    </button>
+                  )}
+                </>
               )}
 
               {contextLayer.elevationGrid && onGenerateContoursFromDEM && (
@@ -715,8 +759,54 @@ export const LayerPanel: React.FC<LayerPanelProps> = ({
                   <span>Generate Contours from DEM...</span>
                 </button>
               )}
+
+              {contextLayer.kind !== 'vector' && onCropRasterLayer && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    onCropRasterLayer(contextLayer.id);
+                    setContextMenu(null);
+                  }}
+                  className="w-full px-3 py-1.5 flex items-center gap-2 text-left hover:bg-emerald-600 hover:text-white transition-colors"
+                >
+                  <Scissors className="w-3.5 h-3.5 shrink-0 text-emerald-600 dark:text-emerald-400" />
+                  <span>Crop Raster by Polygon...</span>
+                </button>
+              )}
+
+              {contextLayer.cropMask && onClearLayerCropMask && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    onClearLayerCropMask(contextLayer.id);
+                    setContextMenu(null);
+                  }}
+                  className="w-full px-3 py-1.5 flex items-center gap-2 text-left hover:bg-amber-600 hover:text-white transition-colors"
+                >
+                  <RotateCcw className="w-3.5 h-3.5 shrink-0 text-amber-500" />
+                  <span>Clear Crop Mask</span>
+                </button>
+              )}
             </>
           )}
+
+          {isContextInMultiSelection &&
+            selectedVectorLayers.length > 0 &&
+            onCreateElevationGridFromLayers && (
+              <div className="border-b border-slate-200 dark:border-slate-800 pb-1 mb-1">
+                <button
+                  type="button"
+                  onClick={() => {
+                    onCreateElevationGridFromLayers(selectedVectorLayers.map((l) => l.id));
+                    setContextMenu(null);
+                  }}
+                  className="w-full px-3 py-1.5 flex items-center gap-2 text-left hover:bg-emerald-600 hover:text-white transition-colors"
+                >
+                  <Grid3x3 className="w-3.5 h-3.5 shrink-0 text-amber-500" />
+                  <span>Create Elevation Grid ({selectedVectorLayers.length} Layers)...</span>
+                </button>
+              </div>
+            )}
 
           {/* Export Layer / Combined Selected Layers */}
           <div className={`${isContextInMultiSelection ? '' : 'border-t border-slate-200 dark:border-slate-800 mt-1 pt-1'}`}>

@@ -17,6 +17,7 @@ export const DEFAULT_SHORTCUTS: KeyboardShortcut[] = [
   { id: 'tool-draw-point', action: 'Digitize Point', category: 'Editing', keys: 'P' },
   { id: 'tool-draw-line', action: 'Digitize LineString', category: 'Editing', keys: 'E' },
   { id: 'tool-draw-poly', action: 'Digitize Polygon', category: 'Editing', keys: 'G' },
+  { id: 'tool-draw-rect', action: 'Digitize Rectangle / Square', category: 'Editing', keys: 'R' },
   { id: 'edit-undo', action: 'Undo Edit', category: 'Editing', keys: 'Ctrl+Z' },
   { id: 'edit-redo', action: 'Redo Edit', category: 'Editing', keys: 'Ctrl+Y' },
   { id: 'view-3d', action: 'Toggle 2D / Split / 3D View', category: 'View', keys: '3' },

@@ -18,12 +18,14 @@ import {
   Mountain,
   Move,
   Pentagon,
+  Pickaxe,
   Printer,
   Redo2,
   Ruler,
   Scissors,
   Settings,
   Spline,
+  Square,
   SquareDashed,
   Undo2,
   WifiOff,
@@ -48,6 +50,7 @@ interface ToolbarProps {
   onOpenOnlineCatalog: () => void;
   onOpenContourModal: () => void;
   onOpenTerrainCompare: () => void;
+  onOpenMiningWorkbench: () => void;
   onOpenPrintComposer: () => void;
   onOpenExportDialog: () => void;
   onOpenWebViewer: () => void;
@@ -101,6 +104,7 @@ export const Toolbar: React.FC<ToolbarProps> = ({
   onOpenOnlineCatalog,
   onOpenContourModal,
   onOpenTerrainCompare,
+  onOpenMiningWorkbench,
   onOpenPrintComposer,
   onOpenExportDialog,
   onOpenWebViewer,
@@ -175,6 +179,13 @@ export const Toolbar: React.FC<ToolbarProps> = ({
             <ToolBtn active={activeTool === 'draw-polygon'} title="Digitize Polygon (G)" onClick={() => onSelectTool('draw-polygon')}>
               <Pentagon className="w-3.5 h-3.5" />
             </ToolBtn>
+            <ToolBtn
+              active={activeTool === 'draw-rectangle'}
+              title="Digitize Rectangle — Hold Shift for Perfect Square (R)"
+              onClick={() => onSelectTool('draw-rectangle')}
+            >
+              <Square className="w-3.5 h-3.5" />
+            </ToolBtn>
             <ToolBtn active={activeTool === 'edit-vertex'} title="Edit Feature Vertices" onClick={() => onSelectTool('edit-vertex')}>
               <Move className="w-3.5 h-3.5" />
             </ToolBtn>
@@ -230,6 +241,10 @@ export const Toolbar: React.FC<ToolbarProps> = ({
             <ToolBtn title="Terrain Comparison — Combine Multiple DEM Elevation Grids (Min / Max / Diff)" onClick={onOpenTerrainCompare}>
               <ArrowUpDown className="w-3.5 h-3.5 text-sky-500" />
               <span>DEM Compare</span>
+            </ToolBtn>
+            <ToolBtn title="Mining & Geology Workbench — Drillholes, Multi-Seam Strata Grids, Quality Attributes, Reserves & Pit Planning" onClick={onOpenMiningWorkbench}>
+              <Pickaxe className="w-3.5 h-3.5 text-amber-500" />
+              <span>Mining</span>
             </ToolBtn>
             <ToolBtn
               title="Buffer active/selected vector layer"

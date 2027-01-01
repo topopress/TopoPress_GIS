@@ -9,6 +9,7 @@
  */
 import type {
   BBox,
+  CropPolygonMask,
   ElevationGridData,
   GeoFeature,
   GeoreferencedImageData,
@@ -501,6 +502,30 @@ export interface RenderMapOptions {
   highRes?: boolean;
 }
 
+function applyLayerCropMaskClip(
+  ctx: CanvasRenderingContext2D,
+  vp: MapViewportState,
+  mask: CropPolygonMask,
+  invert: boolean
+): void {
+  ctx.beginPath();
+  if (invert) {
+    ctx.rect(0, 0, vp.width, vp.height);
+  }
+  for (const poly of mask.polygons) {
+    for (const ring of poly) {
+      if (ring.length < 3) continue;
+      for (let i = 0; i < ring.length; i++) {
+        const [sx, sy] = lonLatToScreen(ring[i], vp);
+        if (i === 0) ctx.moveTo(sx, sy);
+        else ctx.lineTo(sx, sy);
+      }
+      ctx.closePath();
+    }
+  }
+  ctx.clip('evenodd');
+}
+
 /** Render the entire ordered GIS layer stack onto a Canvas 2D context */
 export function renderMapScene(
   ctx: CanvasRenderingContext2D,
@@ -525,9 +550,24 @@ export function renderMapScene(
     ctx.globalAlpha = layer.opacity;
     ctx.globalCompositeOperation = layer.blendMode;
 
+    if (layer.cropMask && layer.cropMask.polygons.length > 0) {
+      // Quick viewport cull for non-inverted polygon crops
+      if (!layer.cropInvert) {
+        const cb = layer.cropMask.bbox;
+        const [cx1, cy1] = lonLatToScreen([cb.minLon, cb.maxLat], vp);
+        const [cx2, cy2] = lonLatToScreen([cb.maxLon, cb.minLat], vp);
+        if (cx2 < 0 || cy2 < 0 || cx1 > vp.width || cy1 > vp.height) {
+          ctx.restore();
+          continue;
+        }
+      }
+      applyLayerCropMaskClip(ctx, vp, layer.cropMask, Boolean(layer.cropInvert));
+    }
+
     if (layer.kind === 'xyz' || layer.kind === 'wms' || layer.kind === 'wmts') {
       const fallbackStyle = layer.metadata?.fallbackStyle ?? 'topo';
-      if (offlineMode) {
+      const isTransparentLabelsOverlay = fallbackStyle === 'labels-overlay';
+      if (offlineMode && !isTransparentLabelsOverlay) {
         renderProceduralOfflineBasemap(ctx, vp, fallbackStyle, isDarkTheme);
       }
 
@@ -540,10 +580,24 @@ export function renderMapScene(
 
         const halfW = vp.width / 2 / scaleDiff;
         const halfH = vp.height / 2 / scaleDiff;
-        const minTx = Math.floor((centerPxZ.x - halfW) / 256);
-        const maxTx = Math.floor((centerPxZ.x + halfW) / 256);
-        const minTy = Math.max(0, Math.floor((centerPxZ.y - halfH) / 256));
-        const maxTy = Math.min(worldTiles - 1, Math.floor((centerPxZ.y + halfH) / 256));
+        let minTx = Math.floor((centerPxZ.x - halfW) / 256);
+        let maxTx = Math.floor((centerPxZ.x + halfW) / 256);
+        let minTy = Math.max(0, Math.floor((centerPxZ.y - halfH) / 256));
+        let maxTy = Math.min(worldTiles - 1, Math.floor((centerPxZ.y + halfH) / 256));
+
+        // Restrict tile requests strictly to the crop polygon's tile bounds when cropped
+        if (layer.cropMask && !layer.cropInvert) {
+          const cb = layer.cropMask.bbox;
+          const cMinLat = Math.max(-85.05, Math.min(85.05, cb.minLat));
+          const cMaxLat = Math.max(-85.05, Math.min(85.05, cb.maxLat));
+          const nw = lonLatToTilePixel(cb.minLon, cMaxLat, z);
+          const se = lonLatToTilePixel(cb.maxLon, cMinLat, z);
+          minTx = Math.max(minTx, Math.floor(nw.x / 256));
+          maxTx = Math.min(maxTx, Math.floor(se.x / 256));
+          minTy = Math.max(minTy, Math.floor(nw.y / 256));
+          maxTy = Math.min(maxTy, Math.floor(se.y / 256));
+          if (maxTx < minTx || maxTy < minTy) return;
+        }
 
         ctx.imageSmoothingEnabled = true;
         ctx.imageSmoothingQuality = 'high';
@@ -647,7 +701,7 @@ export function renderMapScene(
           )}&STYLES=&FORMAT=image/png&TRANSPARENT=TRUE&CRS=EPSG:3857&WIDTH=256&HEIGHT=256&BBOX={bbox3857}`;
           renderTiledUrl(wmsTemplate, layerMaxNativeZoom, false);
         } else {
-          renderTiledUrl(layer.sourceUrl, layerMaxNativeZoom, false);
+          renderTiledUrl(layer.sourceUrl, layerMaxNativeZoom, isTransparentLabelsOverlay);
 
           // Composite optional transparent overlays (e.g., USGS Imagery Topo Hybrid)
           if (layer.metadata?.overlayUrls) {

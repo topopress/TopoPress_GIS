@@ -53,7 +53,7 @@ export const OnlineLayersModal: React.FC<OnlineLayersModalProps> = ({ onAddLayer
           <div className="flex items-center gap-2">
             <Globe className="w-4 h-4 text-sky-500" />
             <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-              Add Online Layer (USGS / 3DEP / NAIP / XYZ / WMS / WMTS)
+              Add Online Layer (USGS / Google / 3DEP / NAIP / XYZ / WMS / WMTS)
             </h2>
           </div>
           <button type="button" onClick={onClose} className="p-1 text-slate-500 hover:text-white">

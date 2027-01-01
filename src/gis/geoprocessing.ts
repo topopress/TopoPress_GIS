@@ -31,7 +31,7 @@ export function elevationAttributeForUnits(
 export function distanceAttributeForUnits(
   distM: number,
   units: UnitsSystem,
-  prefix: 'length' | 'distance' | 'perimeter' | 'buffer' = 'length'
+  prefix: 'length' | 'distance' | 'perimeter' | 'buffer' | 'width' | 'height' = 'length'
 ): { key: string; value: number; unitLabel: 'ft' | 'm' } {
   if (units === 'imperial') {
     return {

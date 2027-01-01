@@ -150,6 +150,10 @@ export interface GISLayer {
   georeferencedImage?: GeoreferencedImageData;
   mbtiles?: MBTilesLayerInfo;
   bounds?: BBox;
+  /** Optional non-destructive polygon crop boundary rendered live in 2D/3D views and exports */
+  cropMask?: CropPolygonMask;
+  /** When true, cuts out the inside of cropMask (inverted cutout) instead of keeping the inside */
+  cropInvert?: boolean;
   metadata?: Record<string, string>;
   locked?: boolean;
 }
@@ -171,6 +175,7 @@ export type MapTool =
   | 'draw-point'
   | 'draw-line'
   | 'draw-polygon'
+  | 'draw-rectangle'
   | 'edit-vertex'
   | 'split-line'
   | 'measure-distance'

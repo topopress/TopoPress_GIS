@@ -1,5 +1,5 @@
 /**
- * Preconfigured Online GIS Layer Catalog (USGS, 3DEP, NAIP, OSM, Carto)
+ * Preconfigured Online GIS Layer Catalog (USGS, 3DEP, NAIP, Google, OSM)
  * Plus Local Tile Cache Manager & Offline Manifest Integrity Verifier
  */
 import type { GISLayer, LayerKind } from './types';
@@ -15,7 +15,7 @@ export interface OnlineLayerTemplate {
   attribution: string;
   crs: string;
   description: string;
-  fallbackStyle: 'topo' | 'hillshade' | 'satellite' | 'dark-street' | 'light-street';
+  fallbackStyle: 'topo' | 'hillshade' | 'satellite' | 'dark-street' | 'light-street' | 'labels-overlay';
   maxNativeZoom: number;
   overlayUrls?: string[];
 }
@@ -80,6 +80,45 @@ export const ONLINE_LAYER_CATALOG: OnlineLayerTemplate[] = [
     maxNativeZoom: 18,
   },
   {
+    id: 'google-imagery',
+    name: 'Google Imagery (Satellite)',
+    provider: 'Google',
+    category: 'Aerial / Satellite',
+    kind: 'xyz',
+    url: 'https://mt1.google.com/vt/lyrs=s&x={x}&y={y}&z={z}',
+    attribution: 'Imagery © Google',
+    crs: 'EPSG:3857',
+    description: 'High-resolution global satellite and aerial imagery without road or place label overlays.',
+    fallbackStyle: 'satellite',
+    maxNativeZoom: 20,
+  },
+  {
+    id: 'google-hybrid',
+    name: 'Google Hybrid (Imagery + Labels)',
+    provider: 'Google',
+    category: 'Aerial / Satellite',
+    kind: 'xyz',
+    url: 'https://mt1.google.com/vt/lyrs=y&x={x}&y={y}&z={z}',
+    attribution: 'Imagery & Labels © Google',
+    crs: 'EPSG:3857',
+    description: 'High-resolution satellite imagery composited with Google road networks, boundaries, and place labels.',
+    fallbackStyle: 'satellite',
+    maxNativeZoom: 20,
+  },
+  {
+    id: 'google-labels',
+    name: 'Google Labels (Overlay)',
+    provider: 'Google',
+    category: 'Street & Basemap',
+    kind: 'xyz',
+    url: 'https://mt1.google.com/vt/lyrs=h&x={x}&y={y}&z={z}',
+    attribution: 'Map Labels © Google',
+    crs: 'EPSG:3857',
+    description: 'Transparent roads, boundaries, and place labels overlay for draping over imagery, DEMs, or hillshades.',
+    fallbackStyle: 'labels-overlay',
+    maxNativeZoom: 20,
+  },
+  {
     id: 'usgs-naip-imagery',
     name: 'USGS NAIP / Satellite Imagery',
     provider: 'USGS / USDA NAIP',
@@ -103,19 +142,6 @@ export const ONLINE_LAYER_CATALOG: OnlineLayerTemplate[] = [
     crs: 'EPSG:3857',
     description: 'Global community-maintained street, trail, and landuse basemap.',
     fallbackStyle: 'light-street',
-    maxNativeZoom: 19,
-  },
-  {
-    id: 'carto-dark-matter',
-    name: 'Carto Dark Matter',
-    provider: 'CARTO',
-    category: 'Street & Basemap',
-    kind: 'xyz',
-    url: 'https://basemaps.cartocdn.com/dark_all/{z}/{x}/{y}.png',
-    attribution: '© OpenStreetMap © CARTO',
-    crs: 'EPSG:3857',
-    description: 'Low-luminance dark vector basemap optimized for bright thematic overlays.',
-    fallbackStyle: 'dark-street',
     maxNativeZoom: 19,
   },
 ];

@@ -1,14 +1,15 @@
 /**
  * 3D Terrain & Globe Texture Compositor + Vector Elevation Helpers
- * Composites live XYZ tiles (Google Imagery, USGS National Map, OSM, Carto),
+ * Composites live XYZ tiles (Google Imagery/Hybrid/Labels, USGS National Map, OSM),
  * OGC WMS layers (USGS 3DEP 1m WMS), or local DEM shader rasters onto a
  * WebGL-ready Canvas aligned pixel-for-pixel with the 3D terrain mesh bbox.
  */
-import type { BBox, GeoFeature, GISLayer, LonLat, RasterShaderConfig } from './types';
+import type { BBox, CropPolygonMask, GeoFeature, GISLayer, LonLat, RasterShaderConfig } from './types';
 import { computeGridDerivatives, type ElevationGrid } from './elevation';
 
 export const GOOGLE_IMAGERY_URL = 'https://mt1.google.com/vt/lyrs=s&x={x}&y={y}&z={z}';
 export const GOOGLE_HYBRID_URL = 'https://mt1.google.com/vt/lyrs=y&x={x}&y={y}&z={z}';
+export const GOOGLE_LABELS_URL = 'https://mt1.google.com/vt/lyrs=h&x={x}&y={y}&z={z}';
 
 export type TerrainOverlaySelection = 'google-imagery' | 'google-hybrid' | 'dem-shader' | string;
 
@@ -306,6 +307,35 @@ function renderLocalRasterShaderCanvas(
  * Render a 1024x1024 WebGL-ready Canvas for the selected 3D Terrain raster/imagery overlay.
  * Returns null if 'dem-shader' is selected or if offline / no tiles could be fetched.
  */
+function applyTerrainCropMaskClip(
+  ctx: CanvasRenderingContext2D,
+  size: number,
+  bbox: BBox,
+  mask: CropPolygonMask,
+  invert: boolean
+): void {
+  const lonSpan = Math.max(1e-9, bbox.maxLon - bbox.minLon);
+  const latSpan = Math.max(1e-9, bbox.maxLat - bbox.minLat);
+
+  ctx.beginPath();
+  if (invert) {
+    ctx.rect(0, 0, size, size);
+  }
+  for (const poly of mask.polygons) {
+    for (const ring of poly) {
+      if (ring.length < 3) continue;
+      for (let i = 0; i < ring.length; i++) {
+        const px = ((ring[i][0] - bbox.minLon) / lonSpan) * size;
+        const py = ((bbox.maxLat - ring[i][1]) / latSpan) * size;
+        if (i === 0) ctx.moveTo(px, py);
+        else ctx.lineTo(px, py);
+      }
+      ctx.closePath();
+    }
+  }
+  ctx.clip('evenodd');
+}
+
 export async function renderTerrainOverlayCanvas(
   demGrid: ElevationGrid,
   overlaySelection: TerrainOverlaySelection,
@@ -320,8 +350,31 @@ export async function renderTerrainOverlayCanvas(
   // Local procedural raster shader layer works fully offline
   const selectedLayer = layers.find((l) => l.id === overlaySelection);
   if (selectedLayer && selectedLayer.kind === 'raster' && selectedLayer.rasterShader) {
+    const rawCanvas = renderLocalRasterShaderCanvas(demGrid, selectedLayer.rasterShader);
+    if (selectedLayer.cropMask && selectedLayer.cropMask.polygons.length > 0) {
+      const size = rawCanvas.width;
+      const masked = document.createElement('canvas');
+      masked.width = size;
+      masked.height = rawCanvas.height;
+      const mctx = masked.getContext('2d');
+      if (mctx) {
+        mctx.fillStyle = '#243038';
+        mctx.fillRect(0, 0, size, rawCanvas.height);
+        mctx.save();
+        applyTerrainCropMaskClip(
+          mctx,
+          size,
+          demGrid.bbox,
+          selectedLayer.cropMask,
+          Boolean(selectedLayer.cropInvert)
+        );
+        mctx.drawImage(rawCanvas, 0, 0);
+        mctx.restore();
+        return { canvas: masked, label: selectedLayer.name };
+      }
+    }
     return {
-      canvas: renderLocalRasterShaderCanvas(demGrid, selectedLayer.rasterShader),
+      canvas: rawCanvas,
       label: selectedLayer.name,
     };
   }
@@ -351,6 +404,15 @@ export async function renderTerrainOverlayCanvas(
       const [blX, blY] = toPx(bl);
 
       ctx.save();
+      if (selectedLayer.cropMask && selectedLayer.cropMask.polygons.length > 0) {
+        applyTerrainCropMaskClip(
+          ctx,
+          size,
+          demGrid.bbox,
+          selectedLayer.cropMask,
+          Boolean(selectedLayer.cropInvert)
+        );
+      }
       ctx.imageSmoothingEnabled = true;
       ctx.imageSmoothingQuality = 'high';
       const a = (trX - tlX) / gi.width;
@@ -406,6 +468,20 @@ export async function renderTerrainOverlayCanvas(
 
   if (selectedLayer && selectedLayer.sourceUrl) {
     const maxNativeZoom = Number(selectedLayer.metadata?.maxNativeZoom ?? 18);
+    const hasCropMask = Boolean(
+      selectedLayer.cropMask && selectedLayer.cropMask.polygons.length > 0
+    );
+    if (hasCropMask && selectedLayer.cropMask) {
+      ctx.save();
+      applyTerrainCropMaskClip(
+        ctx,
+        size,
+        demGrid.bbox,
+        selectedLayer.cropMask,
+        Boolean(selectedLayer.cropInvert)
+      );
+    }
+
     if (selectedLayer.kind === 'wms') {
       const wmsTemplate = buildWmsTileUrl(selectedLayer);
       const n = await compositeTiledUrlOntoCanvas(
@@ -417,6 +493,7 @@ export async function renderTerrainOverlayCanvas(
         Number.isFinite(maxNativeZoom) ? maxNativeZoom : 18,
         signal
       );
+      if (hasCropMask) ctx.restore();
       return n > 0 ? { canvas, label: selectedLayer.name } : null;
     }
 
@@ -451,8 +528,10 @@ export async function renderTerrainOverlayCanvas(
           // Ignore malformed metadata
         }
       }
+      if (hasCropMask) ctx.restore();
       return n > 0 ? { canvas, label: selectedLayer.name } : null;
     }
+    if (hasCropMask) ctx.restore();
   }
 
   return null;

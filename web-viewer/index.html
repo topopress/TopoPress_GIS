@@ -166,9 +166,10 @@
           <select id="basemapSelect">
             <option value="usgsTopo">USGS US Topo</option>
             <option value="usgsImagery">USGS NAIP / Imagery</option>
+            <option value="googleImagery">Google Imagery (Satellite)</option>
+            <option value="googleHybrid">Google Hybrid (Imagery + Labels)</option>
             <option value="usgsHillshade">USGS 3DEP Shaded Relief</option>
             <option value="osm">OpenStreetMap Standard</option>
-            <option value="cartoDark">Carto Dark Matter</option>
           </select>
 
           <div class="section-title">Vector Layers</div>
@@ -223,13 +224,18 @@
           maxNativeZoom: 16,
           maxZoom: 22,
         }),
-        osm: L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
-          attribution: '&copy; OpenStreetMap contributors',
-          maxNativeZoom: 19,
+        googleImagery: L.tileLayer('https://mt1.google.com/vt/lyrs=s&x={x}&y={y}&z={z}', {
+          attribution: 'Imagery &copy; Google',
+          maxNativeZoom: 20,
           maxZoom: 22,
         }),
-        cartoDark: L.tileLayer('https://basemaps.cartocdn.com/dark_all/{z}/{x}/{y}.png', {
-          attribution: '&copy; CARTO',
+        googleHybrid: L.tileLayer('https://mt1.google.com/vt/lyrs=y&x={x}&y={y}&z={z}', {
+          attribution: 'Imagery &amp; Labels &copy; Google',
+          maxNativeZoom: 20,
+          maxZoom: 22,
+        }),
+        osm: L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
+          attribution: '&copy; OpenStreetMap contributors',
           maxNativeZoom: 19,
           maxZoom: 22,
         }),
