@@ -77,10 +77,170 @@ export function getViewportBBox(vp: MapViewportState): BBox {
   return { minLon, minLat, maxLon, maxLat };
 }
 
+interface ResolvedStyle {
+  strokeColor: string;
+  fillColor: string;
+  strokeWidth: number;
+  dash?: number[];
+  fillOpacity: number;
+}
+
+interface CachedMercatorLine {
+  coords: Float64Array;
+  /** 4x decimated LOD for medium zoom panning */
+  lod1: Float64Array | null;
+  /** 16x decimated LOD for wide-area 1,500+ acre overview panning */
+  lod2: Float64Array | null;
+  /** Average segment length in normalized [0..1] Mercator units for automatic LOD selection */
+  avgSegMerc: number;
+  minMx: number;
+  maxMx: number;
+  minMy: number;
+  maxMy: number;
+  midMx: number;
+  midMy: number;
+}
+
+interface CachedMercatorPolygon {
+  rings: Float64Array[];
+  minMx: number;
+  maxMx: number;
+  minMy: number;
+  maxMy: number;
+  centroidMx: number;
+  centroidMy: number;
+}
+
+const mercatorLineCache = new WeakMap<LonLat[], CachedMercatorLine>();
+const mercatorPolygonCache = new WeakMap<LonLat[][], CachedMercatorPolygon>();
+
+function lonLatToNormMercatorY(lat: number): number {
+  const clamped = Math.max(-85.0511, Math.min(85.0511, lat));
+  const rad = (clamped * Math.PI) / 180;
+  return 0.5 - Math.log(Math.tan(Math.PI / 4 + rad / 2)) / (2 * Math.PI);
+}
+
+function buildLineLod(coords: Float64Array, stride: number): Float64Array {
+  const vertCount = coords.length >> 1;
+  const lastVert = vertCount - 1;
+  let outVerts = Math.floor(lastVert / stride) + 1;
+  if ((outVerts - 1) * stride < lastVert) outVerts++;
+  const out = new Float64Array(outVerts * 2);
+  let oi = 0;
+  for (let v = 0; v < lastVert; v += stride) {
+    out[oi++] = coords[v * 2];
+    out[oi++] = coords[v * 2 + 1];
+  }
+  out[oi++] = coords[lastVert * 2];
+  out[oi++] = coords[lastVert * 2 + 1];
+  return out;
+}
+
+function getCachedMercatorLine(pts: LonLat[]): CachedMercatorLine {
+  const existing = mercatorLineCache.get(pts);
+  if (existing) return existing;
+
+  const n = pts.length;
+  const coords = new Float64Array(n * 2);
+  let minMx = Infinity;
+  let maxMx = -Infinity;
+  let minMy = Infinity;
+  let maxMy = -Infinity;
+  let segSum = 0;
+  let prevMx = 0;
+  let prevMy = 0;
+
+  for (let i = 0; i < n; i++) {
+    const pt = pts[i];
+    const mx = (pt[0] + 180) / 360;
+    const my = lonLatToNormMercatorY(pt[1]);
+    coords[i * 2] = mx;
+    coords[i * 2 + 1] = my;
+    if (i > 0) {
+      segSum += Math.abs(mx - prevMx) + Math.abs(my - prevMy);
+    }
+    prevMx = mx;
+    prevMy = my;
+    if (mx < minMx) minMx = mx;
+    if (mx > maxMx) maxMx = mx;
+    if (my < minMy) minMy = my;
+    if (my > maxMy) maxMy = my;
+  }
+
+  const lod1 = n >= 24 ? buildLineLod(coords, 4) : null;
+  const lod2 = n >= 96 ? buildLineLod(coords, 16) : null;
+  const avgSegMerc = n > 1 ? segSum / (n - 1) : 0;
+
+  const midIdx = (n >> 1) * 2;
+  const cached: CachedMercatorLine = {
+    coords,
+    lod1,
+    lod2,
+    avgSegMerc,
+    minMx,
+    maxMx,
+    minMy,
+    maxMy,
+    midMx: coords[midIdx] ?? 0,
+    midMy: coords[midIdx + 1] ?? 0,
+  };
+  mercatorLineCache.set(pts, cached);
+  return cached;
+}
+
+function getCachedMercatorPolygon(rings: LonLat[][]): CachedMercatorPolygon {
+  const existing = mercatorPolygonCache.get(rings);
+  if (existing) return existing;
+
+  const outRings: Float64Array[] = [];
+  let minMx = Infinity;
+  let maxMx = -Infinity;
+  let minMy = Infinity;
+  let maxMy = -Infinity;
+  let sumX = 0;
+  let sumY = 0;
+  let outerCount = 0;
+
+  for (let ri = 0; ri < rings.length; ri++) {
+    const ring = rings[ri];
+    const n = ring.length;
+    const arr = new Float64Array(n * 2);
+    for (let i = 0; i < n; i++) {
+      const pt = ring[i];
+      const mx = (pt[0] + 180) / 360;
+      const my = lonLatToNormMercatorY(pt[1]);
+      arr[i * 2] = mx;
+      arr[i * 2 + 1] = my;
+      if (mx < minMx) minMx = mx;
+      if (mx > maxMx) maxMx = mx;
+      if (my < minMy) minMy = my;
+      if (my > maxMy) maxMy = my;
+      if (ri === 0) {
+        sumX += mx;
+        sumY += my;
+        outerCount++;
+      }
+    }
+    outRings.push(arr);
+  }
+
+  const cached: CachedMercatorPolygon = {
+    rings: outRings,
+    minMx,
+    maxMx,
+    minMy,
+    maxMy,
+    centroidMx: outerCount > 0 ? sumX / outerCount : 0,
+    centroidMy: outerCount > 0 ? sumY / outerCount : 0,
+  };
+  mercatorPolygonCache.set(rings, cached);
+  return cached;
+}
+
 export function resolveFeatureStyle(
   layer: GISLayer,
   feature: GeoFeature
-): { strokeColor: string; fillColor: string; strokeWidth: number; dash?: number[]; fillOpacity: number } {
+): ResolvedStyle {
   const sym = layer.symbology;
   if (!sym) {
     return { strokeColor: '#10b981', fillColor: '#10b981', strokeWidth: 1.5, fillOpacity: 0.2 };
@@ -567,8 +727,9 @@ export function renderMapScene(
 
     if (layer.kind === 'xyz' || layer.kind === 'wms' || layer.kind === 'wmts') {
       const fallbackStyle = layer.metadata?.fallbackStyle ?? 'topo';
-      const isTransparentLabelsOverlay = fallbackStyle === 'labels-overlay';
-      if (offlineMode && !isTransparentLabelsOverlay) {
+      const isTransparentOverlay =
+        fallbackStyle === 'labels-overlay' || fallbackStyle === 'contours-overlay';
+      if (offlineMode && !isTransparentOverlay) {
         renderProceduralOfflineBasemap(ctx, vp, fallbackStyle, isDarkTheme);
       }
 
@@ -581,10 +742,11 @@ export function renderMapScene(
 
         const halfW = vp.width / 2 / scaleDiff;
         const halfH = vp.height / 2 / scaleDiff;
-        let minTx = Math.floor((centerPxZ.x - halfW) / 256);
-        let maxTx = Math.floor((centerPxZ.x + halfW) / 256);
-        let minTy = Math.max(0, Math.floor((centerPxZ.y - halfH) / 256));
-        let maxTy = Math.min(worldTiles - 1, Math.floor((centerPxZ.y + halfH) / 256));
+        const epsPx = 1e-4;
+        let minTx = Math.floor((centerPxZ.x - halfW + epsPx) / 256);
+        let maxTx = Math.floor((centerPxZ.x + halfW - epsPx) / 256);
+        let minTy = Math.max(0, Math.floor((centerPxZ.y - halfH + epsPx) / 256));
+        let maxTy = Math.min(worldTiles - 1, Math.floor((centerPxZ.y + halfH - epsPx) / 256));
 
         // Restrict tile requests strictly to the crop polygon's tile bounds when cropped
         if (layer.cropMask && !layer.cropInvert) {
@@ -760,9 +922,9 @@ export function renderMapScene(
           const wmsTemplate = `${layer.sourceUrl}${sep}SERVICE=WMS&VERSION=1.3.0&REQUEST=GetMap&LAYERS=${encodeURIComponent(
             wmsLayers
           )}&STYLES=&FORMAT=image/png&TRANSPARENT=TRUE&CRS=EPSG:3857&WIDTH=256&HEIGHT=256&BBOX={bbox3857}`;
-          renderTiledUrl(wmsTemplate, layerMaxNativeZoom, false);
+          renderTiledUrl(wmsTemplate, layerMaxNativeZoom, isTransparentOverlay);
         } else {
-          renderTiledUrl(layer.sourceUrl, layerMaxNativeZoom, isTransparentLabelsOverlay);
+          renderTiledUrl(layer.sourceUrl, layerMaxNativeZoom, isTransparentOverlay);
 
           // Composite optional transparent overlays (e.g., USGS Imagery Topo Hybrid)
           if (layer.metadata?.overlayUrls) {
@@ -795,10 +957,139 @@ export function renderMapScene(
       }
     } else if (layer.kind === 'vector' && layer.features) {
       const sym = layer.symbology;
-      for (const feature of layer.features) {
-        const isSelected = opts.selectedFeatureIds?.has(feature.id) ?? false;
-        const style = resolveFeatureStyle(layer, feature);
+      const feats = layer.features;
+      const vertexMode = opts.vertexToolMode ?? (opts.editVertexMode ? 'move' : null);
+      const hasSelection = (opts.selectedFeatureIds?.size ?? 0) > 0;
 
+      // Fast linear Mercator -> Screen transform (zero trig / zero heap allocations per vertex)
+      const worldPx = 256 * Math.pow(2, vp.zoom);
+      const centerMx = (vp.center[0] + 180) / 360;
+      const clampedCenterLat = Math.max(-85.0511, Math.min(85.0511, vp.center[1]));
+      const centerRad = (clampedCenterLat * Math.PI) / 180;
+      const centerMy = 0.5 - Math.log(Math.tan(Math.PI / 4 + centerRad / 2)) / (2 * Math.PI);
+      const originX = vp.width * 0.5 - centerMx * worldPx;
+      const originY = vp.height * 0.5 - centerMy * worldPx;
+
+      // Viewport frustum bounds in normalized [0,1] Mercator space (with 24px safety pad)
+      const padM = 24 / worldPx;
+      const vpMinMx = (0 - originX) / worldPx - padM;
+      const vpMaxMx = (vp.width - originX) / worldPx + padM;
+      const vpMinMy = (0 - originY) / worldPx - padM;
+      const vpMaxMy = (vp.height - originY) / worldPx + padM;
+
+      // Quick layer-level bounds cull if layer declares bounds
+      if (layer.bounds) {
+        const b = layer.bounds;
+        const lMinMx = (b.minLon + 180) / 360;
+        const lMaxMx = (b.maxLon + 180) / 360;
+        const lMaxLat = Math.max(-85.0511, Math.min(85.0511, b.maxLat));
+        const lMinLat = Math.max(-85.0511, Math.min(85.0511, b.minLat));
+        const lMinMy =
+          0.5 - Math.log(Math.tan(Math.PI / 4 + ((lMaxLat * Math.PI) / 180) / 2)) / (2 * Math.PI);
+        const lMaxMy =
+          0.5 - Math.log(Math.tan(Math.PI / 4 + ((lMinLat * Math.PI) / 180) / 2)) / (2 * Math.PI);
+        if (lMaxMx < vpMinMx || lMinMx > vpMaxMx || lMaxMy < vpMinMy || lMinMy > vpMaxMy) {
+          ctx.restore();
+          continue;
+        }
+      }
+
+      // Batch unselected LineStrings by (strokeColor, strokeWidth, dash) to cut thousands of ctx.stroke() calls down to ~2
+      interface LineBatch {
+        strokeColor: string;
+        lineWidth: number;
+        dash?: number[];
+        geoms: CachedMercatorLine[];
+      }
+      const lineBatches = new Map<string, LineBatch>();
+      const selectedLines: Array<{
+        feature: GeoFeature;
+        geom: CachedMercatorLine;
+        style: ResolvedStyle;
+      }> = [];
+      const vertexHandleTargets: GeoFeature[] = [];
+      const pendingLabels: Array<{
+        text: string;
+        x: number;
+        y: number;
+        align: CanvasTextAlign;
+        isContour: boolean;
+      }> = [];
+
+      const isLargeContourLayer =
+        feats.length > 80 && feats[0]?.properties?.contour_type !== undefined;
+
+      for (let fi = 0; fi < feats.length; fi++) {
+        const feature = feats[fi];
+        const isSelected = opts.selectedFeatureIds?.has(feature.id) ?? false;
+        const showVertexHandles =
+          vertexMode !== null &&
+          (hasSelection ? isSelected : opts.activeLayerId === layer.id);
+
+        if (feature.geometry.type === 'LineString') {
+          const pts = feature.geometry.coordinates as LonLat[];
+          if (pts.length < 2) continue;
+          const cached = getCachedMercatorLine(pts);
+          // O(1) viewport frustum cull
+          if (
+            cached.maxMx < vpMinMx ||
+            cached.minMx > vpMaxMx ||
+            cached.maxMy < vpMinMy ||
+            cached.minMy > vpMaxMy
+          ) {
+            continue;
+          }
+
+          const style = resolveFeatureStyle(layer, feature);
+          if (isSelected) {
+            selectedLines.push({ feature, geom: cached, style });
+          } else {
+            const dashKey = style.dash && style.dash.length > 0 ? style.dash.join(',') : '';
+            const batchKey = `${style.strokeColor}|${style.strokeWidth}|${dashKey}`;
+            let batch = lineBatches.get(batchKey);
+            if (!batch) {
+              batch = {
+                strokeColor: style.strokeColor,
+                lineWidth: style.strokeWidth,
+                dash: style.dash,
+                geoms: [],
+              };
+              lineBatches.set(batchKey, batch);
+            }
+            batch.geoms.push(cached);
+          }
+
+          if (sym?.showLabels && sym.labelField) {
+            const label = feature.properties[sym.labelField];
+            const isContour = feature.properties.contour_type !== undefined;
+            const isIndexContour = feature.properties.contour_type === 'Index';
+            if (label && (!isContour || isIndexContour)) {
+              const spanPx =
+                (cached.maxMx - cached.minMx) * worldPx +
+                (cached.maxMy - cached.minMy) * worldPx;
+              if (!isContour || spanPx >= 48) {
+                const mx = cached.midMx * worldPx + originX;
+                const my = cached.midMy * worldPx + originY;
+                if (mx >= 10 && mx <= vp.width - 10 && my >= 10 && my <= vp.height - 10) {
+                  pendingLabels.push({
+                    text: String(label),
+                    x: mx,
+                    y: my,
+                    align: 'center',
+                    isContour,
+                  });
+                }
+              }
+            }
+          }
+
+          if (showVertexHandles && (!isLargeContourLayer || isSelected)) {
+            vertexHandleTargets.push(feature);
+          }
+          continue;
+        }
+
+        const style = resolveFeatureStyle(layer, feature);
         ctx.save();
         if (style.dash && style.dash.length > 0) {
           ctx.setLineDash(style.dash);
@@ -806,15 +1097,36 @@ export function renderMapScene(
 
         if (feature.geometry.type === 'Polygon') {
           const rings = feature.geometry.coordinates as LonLat[][];
+          const cachedPoly = getCachedMercatorPolygon(rings);
+          if (
+            cachedPoly.maxMx < vpMinMx ||
+            cachedPoly.minMx > vpMaxMx ||
+            cachedPoly.maxMy < vpMinMy ||
+            cachedPoly.minMy > vpMaxMy
+          ) {
+            ctx.restore();
+            continue;
+          }
+
           ctx.beginPath();
-          rings.forEach((ring) => {
-            ring.forEach((pt, idx) => {
-              const [sx, sy] = lonLatToScreen(pt, vp);
-              if (idx === 0) ctx.moveTo(sx, sy);
-              else ctx.lineTo(sx, sy);
-            });
+          for (let ri = 0; ri < cachedPoly.rings.length; ri++) {
+            const ringArr = cachedPoly.rings[ri];
+            const len = ringArr.length;
+            if (len < 4) continue;
+            let lastX = ringArr[0] * worldPx + originX;
+            let lastY = ringArr[1] * worldPx + originY;
+            ctx.moveTo(lastX, lastY);
+            for (let k = 2; k < len; k += 2) {
+              const sx = ringArr[k] * worldPx + originX;
+              const sy = ringArr[k + 1] * worldPx + originY;
+              if (k >= len - 2 || Math.abs(sx - lastX) + Math.abs(sy - lastY) >= 1.2) {
+                ctx.lineTo(sx, sy);
+                lastX = sx;
+                lastY = sy;
+              }
+            }
             ctx.closePath();
-          });
+          }
 
           if (style.fillOpacity > 0) {
             ctx.save();
@@ -828,48 +1140,34 @@ export function renderMapScene(
           ctx.lineWidth = isSelected ? style.strokeWidth + 1.8 : style.strokeWidth;
           ctx.stroke();
 
-          if (sym?.showLabels && sym.labelField && rings[0]?.length > 2) {
+          if (sym?.showLabels && sym.labelField && cachedPoly.rings[0]?.length >= 6) {
             const label = feature.properties[sym.labelField];
             if (label !== undefined && label !== null) {
-              let cx = 0;
-              let cy = 0;
-              rings[0].forEach((pt) => {
-                const [sx, sy] = lonLatToScreen(pt, vp);
-                cx += sx;
-                cy += sy;
-              });
-              cx /= rings[0].length;
-              cy /= rings[0].length;
-              drawCartoLabel(ctx, String(label), cx, cy, isDarkTheme);
-            }
-          }
-        } else if (feature.geometry.type === 'LineString') {
-          const pts = feature.geometry.coordinates as LonLat[];
-          if (pts.length >= 2) {
-            ctx.beginPath();
-            pts.forEach((pt, idx) => {
-              const [sx, sy] = lonLatToScreen(pt, vp);
-              if (idx === 0) ctx.moveTo(sx, sy);
-              else ctx.lineTo(sx, sy);
-            });
-            ctx.lineCap = 'round';
-            ctx.lineJoin = 'round';
-            ctx.strokeStyle = isSelected ? '#facc15' : style.strokeColor;
-            ctx.lineWidth = isSelected ? style.strokeWidth + 2 : style.strokeWidth;
-            ctx.stroke();
-
-            if (sym?.showLabels && sym.labelField) {
-              const label = feature.properties[sym.labelField];
-              const isIndexContour = feature.properties.contour_type === 'Index';
-              if (label && (!feature.properties.contour_type || isIndexContour)) {
-                const mid = pts[Math.floor(pts.length / 2)];
-                const [mx, my] = lonLatToScreen(mid, vp);
-                drawCartoLabel(ctx, String(label), mx, my, isDarkTheme);
+              const cx = cachedPoly.centroidMx * worldPx + originX;
+              const cy = cachedPoly.centroidMy * worldPx + originY;
+              if (cx >= -40 && cx <= vp.width + 40 && cy >= -20 && cy <= vp.height + 20) {
+                pendingLabels.push({
+                  text: String(label),
+                  x: cx,
+                  y: cy,
+                  align: 'center',
+                  isContour: false,
+                });
               }
             }
           }
         } else if (feature.geometry.type === 'Point') {
-          const [sx, sy] = lonLatToScreen(feature.geometry.coordinates as LonLat, vp);
+          const pt = feature.geometry.coordinates as LonLat;
+          const pmx = (pt[0] + 180) / 360;
+          const pLat = Math.max(-85.0511, Math.min(85.0511, pt[1]));
+          const pmy =
+            0.5 - Math.log(Math.tan(Math.PI / 4 + ((pLat * Math.PI) / 180) / 2)) / (2 * Math.PI);
+          if (pmx < vpMinMx || pmx > vpMaxMx || pmy < vpMinMy || pmy > vpMaxMy) {
+            ctx.restore();
+            continue;
+          }
+          const sx = pmx * worldPx + originX;
+          const sy = pmy * worldPx + originY;
           const r = sym?.pointRadius ?? 5;
           ctx.beginPath();
           ctx.arc(sx, sy, isSelected ? r + 2.5 : r, 0, Math.PI * 2);
@@ -882,19 +1180,146 @@ export function renderMapScene(
           if (sym?.showLabels && sym.labelField) {
             const label = feature.properties[sym.labelField];
             if (label) {
-              drawCartoLabel(ctx, String(label), sx + r + 5, sy - 4, isDarkTheme, 'left');
+              pendingLabels.push({
+                text: String(label),
+                x: sx + r + 5,
+                y: sy - 4,
+                align: 'left',
+                isContour: false,
+              });
             }
           }
         }
 
-        // Draw vertex handles when a vertex editing tool (Move / Add / Delete) is active
-        const vertexMode = opts.vertexToolMode ?? (opts.editVertexMode ? 'move' : null);
-        const hasSelection = (opts.selectedFeatureIds?.size ?? 0) > 0;
-        const showVertexHandles =
-          vertexMode !== null &&
-          (hasSelection ? isSelected : opts.activeLayerId === layer.id);
-
         if (showVertexHandles) {
+          vertexHandleTargets.push(feature);
+        }
+
+        ctx.restore();
+      }
+
+      // Stroke all batched LineStrings using Multi-LOD pyramids + chunked path flushing
+      // so 1,500+ acre 1ft contour layers pan & zoom smoothly at 60 FPS
+      if (lineBatches.size > 0) {
+        ctx.save();
+        for (const batch of lineBatches.values()) {
+          const useFastJoin = isLargeContourLayer && batch.lineWidth <= 1.6;
+          ctx.lineCap = useFastJoin ? 'butt' : 'round';
+          ctx.lineJoin = useFastJoin ? 'bevel' : 'round';
+          ctx.setLineDash(batch.dash && batch.dash.length > 0 ? batch.dash : []);
+          ctx.strokeStyle = batch.strokeColor;
+          ctx.lineWidth = batch.lineWidth;
+          ctx.beginPath();
+
+          const geoms = batch.geoms;
+          let segsInPath = 0;
+          const FLUSH_THRESHOLD = 4000;
+
+          for (let gi = 0; gi < geoms.length; gi++) {
+            const g = geoms[gi];
+            // Skip tiny sub-2.2px micro-contours when zoomed far out over large contour layers
+            if (
+              isLargeContourLayer &&
+              ((g.maxMx - g.minMx) + (g.maxMy - g.minMy)) * worldPx < 2.2
+            ) {
+              continue;
+            }
+
+            // Pick precomputed LOD array (16x or 4x fewer loop iterations when zoomed out!)
+            const pxPerSeg = g.avgSegMerc * worldPx;
+            const arr =
+              pxPerSeg < 0.4 && g.lod2
+                ? g.lod2
+                : pxPerSeg < 1.2 && g.lod1
+                  ? g.lod1
+                  : g.coords;
+
+            const len = arr.length;
+            if (len < 4) continue;
+            let lastX = arr[0] * worldPx + originX;
+            let lastY = arr[1] * worldPx + originY;
+            ctx.moveTo(lastX, lastY);
+            const lastPair = len - 2;
+            for (let k = 2; k < len; k += 2) {
+              const sx = arr[k] * worldPx + originX;
+              const sy = arr[k + 1] * worldPx + originY;
+              if (k === lastPair || Math.abs(sx - lastX) + Math.abs(sy - lastY) >= 1.35) {
+                ctx.lineTo(sx, sy);
+                lastX = sx;
+                lastY = sy;
+                segsInPath++;
+              }
+            }
+            if (segsInPath >= FLUSH_THRESHOLD) {
+              ctx.stroke();
+              ctx.beginPath();
+              segsInPath = 0;
+            }
+          }
+          if (segsInPath > 0) {
+            ctx.stroke();
+          }
+        }
+        ctx.restore();
+      }
+
+      // Draw selected LineStrings on top
+      if (selectedLines.length > 0) {
+        ctx.save();
+        ctx.lineCap = 'round';
+        ctx.lineJoin = 'round';
+        for (const item of selectedLines) {
+          const arr = item.geom.coords;
+          const len = arr.length;
+          if (len < 4) continue;
+          ctx.setLineDash(item.style.dash && item.style.dash.length > 0 ? item.style.dash : []);
+          ctx.strokeStyle = '#facc15';
+          ctx.lineWidth = item.style.strokeWidth + 2;
+          ctx.beginPath();
+          ctx.moveTo(arr[0] * worldPx + originX, arr[1] * worldPx + originY);
+          for (let k = 2; k < len; k += 2) {
+            ctx.lineTo(arr[k] * worldPx + originX, arr[k + 1] * worldPx + originY);
+          }
+          ctx.stroke();
+        }
+        ctx.restore();
+      }
+
+      // Batched label rendering with fast screen-grid collision throttling for contour labels
+      if (pendingLabels.length > 0) {
+        ctx.save();
+        ctx.font = '600 10.5px "IBM Plex Mono", monospace';
+        ctx.textBaseline = 'middle';
+        ctx.lineWidth = 3;
+        ctx.strokeStyle = isDarkTheme ? 'rgba(12, 16, 21, 0.9)' : 'rgba(255, 255, 255, 0.92)';
+        ctx.fillStyle = isDarkTheme ? '#f1f5f9' : '#0f172a';
+
+        const occupiedCells = isLargeContourLayer ? new Set<number>() : null;
+        let lastAlign: CanvasTextAlign | null = null;
+        for (let li = 0; li < pendingLabels.length; li++) {
+          const lbl = pendingLabels[li];
+          if (occupiedCells && lbl.isContour) {
+            const gx = Math.floor(lbl.x / 96);
+            const gy = Math.floor(lbl.y / 30);
+            const cellKey = gy * 10000 + gx;
+            if (occupiedCells.has(cellKey)) continue;
+            occupiedCells.add(cellKey);
+          }
+          if (lastAlign !== lbl.align) {
+            ctx.textAlign = lbl.align;
+            lastAlign = lbl.align;
+          }
+          ctx.strokeText(lbl.text, lbl.x, lbl.y);
+          ctx.fillText(lbl.text, lbl.x, lbl.y);
+        }
+        ctx.restore();
+      }
+
+      // Draw vertex handles when a vertex editing tool (Move / Add / Delete) is active
+      if (vertexHandleTargets.length > 0 && vertexMode !== null) {
+        ctx.save();
+        ctx.setLineDash([]);
+        for (const feature of vertexHandleTargets) {
           const rawVerts: LonLat[] =
             feature.geometry.type === 'Point'
               ? [feature.geometry.coordinates as LonLat]
@@ -908,16 +1333,15 @@ export function renderMapScene(
             rawVerts[0][1] === rawVerts[rawVerts.length - 1][1];
           const uniqueVerts = isClosedPoly ? rawVerts.slice(0, -1) : rawVerts;
 
-          ctx.setLineDash([]);
-
           if (vertexMode === 'add' && feature.geometry.type !== 'Point' && rawVerts.length >= 2) {
-            // Draw midpoint '+' markers on each segment
-            const segCount = feature.geometry.type === 'Polygon' ? uniqueVerts.length : rawVerts.length - 1;
+            const segCount =
+              feature.geometry.type === 'Polygon' ? uniqueVerts.length : rawVerts.length - 1;
             for (let s = 0; s < segCount; s++) {
               const a = uniqueVerts[s];
-              const b = feature.geometry.type === 'Polygon'
-                ? uniqueVerts[(s + 1) % uniqueVerts.length]
-                : rawVerts[s + 1];
+              const b =
+                feature.geometry.type === 'Polygon'
+                  ? uniqueVerts[(s + 1) % uniqueVerts.length]
+                  : rawVerts[s + 1];
               const [ax, ay] = lonLatToScreen(a, vp);
               const [bx, by] = lonLatToScreen(b, vp);
               if (Math.hypot(bx - ax, by - ay) < 18) continue;
@@ -941,7 +1365,6 @@ export function renderMapScene(
               ctx.stroke();
             }
 
-            // Draw existing vertices as subtle anchor squares
             uniqueVerts.forEach((v) => {
               const [vx, vy] = lonLatToScreen(v, vp);
               ctx.fillStyle = '#ffffff';
@@ -981,7 +1404,6 @@ export function renderMapScene(
             });
           }
         }
-
         ctx.restore();
       }
     }

@@ -95,7 +95,7 @@ import {
   applyWorldFileToImageLayer,
   loadGeoreferencedImageLayer,
 } from './gis/worldFile';
-import { exportLayersToDXF } from './gis/dxfExporter';
+import { exportLayersToDXFAsync } from './gis/dxfExporter';
 import { TiffImportModal } from './components/TiffImportModal';
 import { inspectTiffFile, type TiffInspectionResult } from './gis/tiffImporter';
 import {
@@ -166,9 +166,7 @@ export default function App() {
 
   // Cursor & Terrain Analysis state
   const [cursorCoord, setCursorCoord] = useState<LonLat>(DEFAULT_MAP_CENTER);
-  const [cursorElevM, setCursorElevM] = useState<number>(() =>
-    sampleSyntheticElevationM(DEFAULT_MAP_CENTER[0], DEFAULT_MAP_CENTER[1])
-  );
+  const [cursorElevM, setCursorElevM] = useState<number | null>(null);
   const [profileLine, setProfileLine] = useState<[LonLat, LonLat] | null>(null);
   const [profileSamples, setProfileSamples] = useState<ProfileSample[]>([]);
   const [profilePoints, setProfilePoints] = useState<ProfilePoint[]>([]);
@@ -1694,15 +1692,23 @@ export default function App() {
         }
       } else if (format === 'dxf') {
         try {
-          const res = exportLayersToDXF([layer], {
+          if ((layer.features?.length ?? 0) >= 1000) {
+            notify(`Streaming "${layer.name}" to AutoCAD DXF...`);
+          }
+          const res = await exportLayersToDXFAsync([layer], {
             crs: settings.defaultCrs,
             units: settings.units,
             include3DElevation: true,
             includeLabels: true,
+            includeContourLabels: false,
           });
+          const sizeLabel =
+            res.byteLength >= 1024 * 1024
+              ? `${(res.byteLength / (1024 * 1024)).toFixed(1)} MB`
+              : `${Math.max(1, Math.round(res.byteLength / 1024))} KB`;
           triggerBrowserDownload(res.blob, `${slug}.dxf`);
           notify(
-            `Exported "${layer.name}" as AutoCAD DXF (${res.entityCount} CAD entities · ${res.crs} · 3D Z in ${res.zUnit})`
+            `Exported "${layer.name}" as AutoCAD DXF (${sizeLabel} · ${res.entityCount.toLocaleString()} CAD entities · ${res.crs} · 3D Z in ${res.zUnit} · Contour labels off)`
           );
         } catch (err) {
           notify(`DXF export failed: ${err instanceof Error ? err.message : 'Unknown error'}`);
@@ -1779,15 +1785,24 @@ export default function App() {
             `Exported ${res.layerCount} layers (${res.featureCount} features · ${res.geometryTypes.join(' + ')} · ${res.fieldCount} merged columns) to ${slug}.gpkg`
           );
         } else if (format === 'dxf') {
-          const res = exportLayersToDXF(targetLayers, {
+          const totalFeat = targetLayers.reduce((s, l) => s + (l.features?.length ?? 0), 0);
+          if (totalFeat >= 1000) {
+            notify(`Streaming ${totalFeat.toLocaleString()} features to AutoCAD DXF...`);
+          }
+          const res = await exportLayersToDXFAsync(targetLayers, {
             crs: settings.defaultCrs,
             units: settings.units,
             include3DElevation: true,
             includeLabels: true,
+            includeContourLabels: false,
           });
+          const sizeLabel =
+            res.byteLength >= 1024 * 1024
+              ? `${(res.byteLength / (1024 * 1024)).toFixed(1)} MB`
+              : `${Math.max(1, Math.round(res.byteLength / 1024))} KB`;
           triggerBrowserDownload(res.blob, `${slug}.dxf`);
           notify(
-            `Exported ${res.layerCount} layers (${res.entityCount} CAD entities across ${res.cadLayerNames.length} CAD layers · ${res.crs} · 3D Z in ${res.zUnit}) to ${slug}.dxf`
+            `Exported ${res.layerCount} layers (${sizeLabel} · ${res.entityCount.toLocaleString()} CAD entities across ${res.cadLayerNames.length} CAD layers · ${res.crs} · 3D Z in ${res.zUnit} · Contour labels off) to ${slug}.dxf`
           );
         } else if (format === 'kml') {
           const kml = exportMergedLayersToKML(targetLayers, baseName);
@@ -2457,10 +2472,16 @@ export default function App() {
   ];
 
   const currentScale = zoomToScaleDenominator(center[1], zoom);
+  const hasElevationGridLayer = useMemo(
+    () => layers.some((l) => Boolean(l.elevationGrid)),
+    [layers]
+  );
   const elevDisplay =
-    settings.units === 'imperial'
-      ? `${Math.round(cursorElevM * 3.28084).toLocaleString()} ft`
-      : `${cursorElevM.toFixed(1)} m`;
+    cursorElevM !== null && Number.isFinite(cursorElevM)
+      ? settings.units === 'imperial'
+        ? `${Math.round(cursorElevM * 3.28084).toLocaleString()} ft`
+        : `${cursorElevM.toFixed(1)} m`
+      : '—';
 
   return (
     <div className="h-screen w-screen flex flex-col overflow-hidden bg-slate-100 dark:bg-[#0c1015] text-slate-900 dark:text-slate-100">
@@ -2895,10 +2916,14 @@ export default function App() {
           <span className="truncate">
             Coord: {formatCoordinate(cursorCoord, settings.defaultCrs)}
           </span>
-          <span aria-hidden="true" className="text-slate-400">
-            ·
-          </span>
-          <span className="whitespace-nowrap">3DEP Elev: {elevDisplay}</span>
+          {hasElevationGridLayer && (
+            <>
+              <span aria-hidden="true" className="text-slate-400">
+                ·
+              </span>
+              <span className="whitespace-nowrap">Elev: {elevDisplay}</span>
+            </>
+          )}
           <span aria-hidden="true" className="text-slate-400">
             ·
           </span>
@@ -3299,9 +3324,11 @@ export default function App() {
       {showOnlineModal && (
         <OnlineLayersModal
           onAddLayer={(layer) => {
-            const isLabelsOverlay = layer.metadata?.fallbackStyle === 'labels-overlay';
+            const isTransparentOverlay =
+              layer.metadata?.fallbackStyle === 'labels-overlay' ||
+              layer.metadata?.fallbackStyle === 'contours-overlay';
             commitLayers((prev) =>
-              isLabelsOverlay
+              isTransparentOverlay
                 ? [layer, ...prev]
                 : [...prev.slice(0, Math.max(0, prev.length - 1)), layer, ...prev.slice(-1)]
             );

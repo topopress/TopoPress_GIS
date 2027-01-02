@@ -22,17 +22,20 @@ import {
   exportLayersToGeoPackageBlob,
   exportMergedLayersToGeoJSON,
   exportMergedLayersToKMZBlob,
-  mergeVectorLayersForExport,
 } from '../gis/geopackage';
 import {
   estimateMBTilesPyramid,
   exportSingleMBTilesBlob,
+  getActiveBasemapMaxNativeZoom,
+  MBTILES_AUTO_SPLIT_RECOMMENDED_BYTES,
   MBTILES_LARGE_EXPORT_ADVISORY_TILES,
   MBTILES_MAX_ZOOM,
   MBTILES_MIN_ZOOM,
+  MBTILES_SAFE_PART_BYTES,
+  type MBTilesExportProgress,
   type MBTilesTileFormat,
 } from '../gis/mbtiles';
-import { exportLayersToDXF } from '../gis/dxfExporter';
+import { exportLayersToDXFAsync } from '../gis/dxfExporter';
 import { BUILTIN_CRS_LIST, lonLatToTilePixel, metersPerPixel, tilePixelToLonLat } from '../gis/crs';
 import { getViewportBBox, lonLatToScreen, renderMapScene } from '../gis/mapRenderer';
 import { haversineDistanceM } from '../gis/geoprocessing';
@@ -126,11 +129,13 @@ export const ExportDialogModal: React.FC<ExportDialogModalProps> = ({
   const [jpegQuality, setJpegQuality] = useState<number>(90);
   const [packageRasterAsZip, setPackageRasterAsZip] = useState<boolean>(true);
   const [dxfInclude3D, setDxfInclude3D] = useState<boolean>(true);
+  const [dxfIncludeContourLabels, setDxfIncludeContourLabels] = useState<boolean>(false);
   const [dxfIncludeLabels, setDxfIncludeLabels] = useState<boolean>(true);
   const [dxfCrs, setDxfCrs] = useState<string>(crs);
   const [status, setStatus] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [jpegProgress, setJpegProgress] = useState<TiledJpegExportProgress | null>(null);
+  const [dxfProgress, setDxfProgress] = useState<{ percent: number; stage: string } | null>(null);
   const exportAbortRef = useRef<AbortController | null>(null);
 
   const allVectorLayers = useMemo(
@@ -157,10 +162,30 @@ export const ExportDialogModal: React.FC<ExportDialogModalProps> = ({
     [allVectorLayers, selectedVectorExportIds]
   );
 
-  const mergedVectorPreview = useMemo(
-    () => mergeVectorLayersForExport(chosenVectorLayers),
-    [chosenVectorLayers]
-  );
+  // Zero-copy fast summary so opening Export with 10,000+ contour features is instantaneous
+  const vectorExportSummary = useMemo(() => {
+    let featureCount = 0;
+    const geomTypes = new Set<string>();
+    const columns = new Set<string>();
+    for (const layer of chosenVectorLayers) {
+      const feats = layer.features ?? [];
+      featureCount += feats.length;
+      if (layer.geometryType) geomTypes.add(layer.geometryType);
+      const sampleCap = Math.min(feats.length, 64);
+      for (let i = 0; i < sampleCap; i++) {
+        const f = feats[i];
+        geomTypes.add(f.geometry.type);
+        if (f.properties) {
+          for (const k of Object.keys(f.properties)) columns.add(k);
+        }
+      }
+    }
+    return {
+      featureCount,
+      geometryTypes: Array.from(geomTypes),
+      columnCount: columns.size,
+    };
+  }, [chosenVectorLayers]);
 
   const isVectorExportFormat =
     format === 'kmz' || format === 'gpkg' || format === 'geojson' || format === 'dxf';
@@ -194,11 +219,8 @@ export const ExportDialogModal: React.FC<ExportDialogModalProps> = ({
   const [mbtilesMinZoom, setMbtilesMinZoom] = useState<number>(() => Math.max(MBTILES_MIN_ZOOM, defaultBaseZoom - 1));
   const [mbtilesMaxZoom, setMbtilesMaxZoom] = useState<number>(() => defaultBaseZoom);
   const [mbtilesTileFormat, setMbtilesTileFormat] = useState<MBTilesTileFormat>('png');
-  const [mbtilesProgress, setMbtilesProgress] = useState<{
-    done: number;
-    total: number;
-    z: number;
-  } | null>(null);
+  const [mbtilesAutoSplit, setMbtilesAutoSplit] = useState<boolean>(true);
+  const [mbtilesProgress, setMbtilesProgress] = useState<MBTilesExportProgress | null>(null);
 
   const unitLabel = units === 'imperial' ? 'ft' : 'm';
   const unitFactor = units === 'imperial' ? FT_PER_M : 1;
@@ -266,6 +288,9 @@ export const ExportDialogModal: React.FC<ExportDialogModalProps> = ({
     () => metersPerPixel((exportBBox.minLat + exportBBox.maxLat) / 2, mbtilesMaxZoom) * unitFactor,
     [exportBBox, mbtilesMaxZoom, unitFactor]
   );
+
+  const activeBasemapNativeInfo = useMemo(() => getActiveBasemapMaxNativeZoom(layers), [layers]);
+  const mbtilesNeedsSplit = mbtilesEstimate.estimatedBytes >= MBTILES_AUTO_SPLIT_RECOMMENDED_BYTES;
 
   const usePngAlphaForRaster = Boolean(
     (format === 'jpg-jgw' || format === 'geotiff') && effectiveCropMask && transparentOutsideCrop
@@ -579,15 +604,22 @@ export const ExportDialogModal: React.FC<ExportDialogModalProps> = ({
           setStatus('Select at least one vector or contour layer with features to export.');
           return;
         }
-        const res = exportLayersToDXF(chosenVectorLayers, {
+        setDxfProgress({ percent: 2, stage: 'Scanning layers & bounds...' });
+        const res = await exportLayersToDXFAsync(chosenVectorLayers, {
           crs: dxfCrs,
           units,
           include3DElevation: dxfInclude3D,
           includeLabels: dxfIncludeLabels,
+          includeContourLabels: dxfIncludeContourLabels,
+          onProgress: (p) => setDxfProgress(p),
         });
+        const sizeLabel =
+          res.byteLength >= 1024 * 1024
+            ? `${(res.byteLength / (1024 * 1024)).toFixed(1)} MB`
+            : `${Math.max(1, Math.round(res.byteLength / 1024))} KB`;
         triggerBrowserDownload(res.blob, `${safeSlug}.dxf`);
         setStatus(
-          `Exported AutoCAD DXF ${safeSlug}.dxf (${res.entityCount.toLocaleString()} CAD entities across ${res.cadLayerNames.length} CAD layers · ${res.crs}${dxfInclude3D ? ` · 3D Z (${res.zUnit})` : ' · 2D'})`
+          `Exported AutoCAD DXF ${safeSlug}.dxf (${sizeLabel} · ${res.entityCount.toLocaleString()} CAD entities across ${res.cadLayerNames.length} CAD layers · ${res.crs}${dxfInclude3D ? ` · 3D Z (${res.zUnit})` : ' · 2D'}${!dxfIncludeContourLabels ? ' · Contour labels off' : ''})`
         );
       } else if (format === 'jpg-jgw' || format === 'geotiff') {
         const { outW, outH, effPxX, effPxY, effMetersX, effMetersY, usesStreamingEncoder } =
@@ -698,8 +730,22 @@ export const ExportDialogModal: React.FC<ExportDialogModalProps> = ({
       } else if (format === 'mbtiles') {
         const controller = new AbortController();
         exportAbortRef.current = controller;
-        setMbtilesProgress({ done: 0, total: mbtilesEstimate.totalTiles, z: mbtilesMinZoom });
-        const { blob, tileCount, minZoom, maxZoom } = await exportSingleMBTilesBlob({
+        setMbtilesProgress({
+          done: 0,
+          total: mbtilesEstimate.totalTiles,
+          z: mbtilesMinZoom,
+          stage: `Loading & verifying tiles (z${mbtilesMinZoom})...`,
+          loadedSourceTiles: 0,
+          retriedSourceTiles: 0,
+          failedSourceTiles: 0,
+          bytesWritten: 0,
+          tilesPerSec: 0,
+          etaSec: null,
+          partIndex: 1,
+          skippedOutsideCrop: 0,
+        });
+        const useSplit = mbtilesAutoSplit && mbtilesNeedsSplit;
+        const result = await exportSingleMBTilesBlob({
           projectName,
           bbox: exportBBox,
           minZoom: mbtilesMinZoom,
@@ -712,15 +758,41 @@ export const ExportDialogModal: React.FC<ExportDialogModalProps> = ({
           offlineMode,
           cropPolygon: effectiveCropMask,
           signal: controller.signal,
-          onProgress: (done, total, z) => setMbtilesProgress({ done, total, z }),
+          maxPartBytes: useSplit ? MBTILES_SAFE_PART_BYTES : undefined,
+          onPartReady: useSplit
+            ? (part) => {
+                const suffix = `_part${String(part.partIndex).padStart(2, '0')}`;
+                triggerBrowserDownload(part.blob, `${safeSlug}${suffix}.mbtiles`);
+              }
+            : undefined,
+          onProgress: (prog) => setMbtilesProgress(prog),
         });
-        triggerBrowserDownload(blob, `${safeSlug}.mbtiles`);
-        const sizeKb = blob.size >= 1024 * 1024
-          ? `${(blob.size / (1024 * 1024)).toFixed(2)} MB`
-          : `${Math.max(1, Math.round(blob.size / 1024))} KB`;
-        const cropNote = effectiveCropMask ? ` · cropped to "${effectiveCropMask.label}"` : '';
+        if (!useSplit) {
+          triggerBrowserDownload(result.blob, `${safeSlug}.mbtiles`);
+        }
+        const totalSizeLabel =
+          result.totalBytes >= 1024 * 1024 * 1024
+            ? `${(result.totalBytes / (1024 * 1024 * 1024)).toFixed(2)} GB`
+            : result.totalBytes >= 1024 * 1024
+              ? `${(result.totalBytes / (1024 * 1024)).toFixed(2)} MB`
+              : `${Math.max(1, Math.round(result.totalBytes / 1024))} KB`;
+        const cropNote = effectiveCropMask
+          ? ` · cropped to "${effectiveCropMask.label}"${
+              result.skippedOutsideCrop > 0
+                ? ` (${result.skippedOutsideCrop.toLocaleString()} exterior tiles skipped)`
+                : ''
+            }`
+          : '';
+        const verifyNote =
+          result.failedSourceTiles > 0
+            ? ` · ${result.loadedSourceTiles.toLocaleString()} tiles verified (${result.failedSourceTiles} fallback)`
+            : result.loadedSourceTiles > 0
+              ? ` · 100% source tiles verified (${result.loadedSourceTiles.toLocaleString()})`
+              : '';
+        const partNote =
+          result.partCount > 1 ? ` across ${result.partCount} safe .mbtiles parts` : '';
         setStatus(
-          `Exported single SQLite MBTiles file ${safeSlug}.mbtiles (${tileCount.toLocaleString()} ${mbtilesTileFormat.toUpperCase()} tiles · z${minZoom}–z${maxZoom} · ${sizeKb}${cropNote})`
+          `Exported SQLite MBTiles ${safeSlug}.mbtiles${partNote} (${result.tileCount.toLocaleString()} ${mbtilesTileFormat.toUpperCase()} tiles · z${result.minZoom}–z${result.maxZoom} · ${totalSizeLabel}${verifyNote}${cropNote})`
         );
       } else if (format === 'ascii-dem') {
         const { outW, outH, effPxX, effPxY } = resolutionPlan;
@@ -755,6 +827,7 @@ export const ExportDialogModal: React.FC<ExportDialogModalProps> = ({
     } finally {
       exportAbortRef.current = null;
       setJpegProgress(null);
+      setDxfProgress(null);
       setMbtilesProgress(null);
       setBusy(false);
     }
@@ -952,10 +1025,10 @@ export const ExportDialogModal: React.FC<ExportDialogModalProps> = ({
                   <div className="text-[10.5px] font-mono text-emerald-700 dark:text-emerald-300">
                     Output summary: {chosenVectorLayers.length}{' '}
                     {chosenVectorLayers.length === 1 ? 'layer' : 'layers'} ·{' '}
-                    {mergedVectorPreview.features.length.toLocaleString()} features ·{' '}
-                    {mergedVectorPreview.geometryTypes.join(' + ')} ·{' '}
-                    {mergedVectorPreview.columns.length} merged attribute{' '}
-                    {mergedVectorPreview.columns.length === 1 ? 'column' : 'columns'}
+                    {vectorExportSummary.featureCount.toLocaleString()} features ·{' '}
+                    {vectorExportSummary.geometryTypes.join(' + ')} ·{' '}
+                    {vectorExportSummary.columnCount} merged attribute{' '}
+                    {vectorExportSummary.columnCount === 1 ? 'column' : 'columns'}
                   </div>
                 )}
 
@@ -980,10 +1053,11 @@ export const ExportDialogModal: React.FC<ExportDialogModalProps> = ({
                       </label>
                       <div className="text-[10.5px] text-slate-500 dark:text-slate-400 pt-3">
                         Contours split automatically into <span className="font-mono">_INDEX</span> and{' '}
-                        <span className="font-mono">_INTERMEDIATE</span> CAD layers with AutoCAD colors.
+                        <span className="font-mono">_INTERMEDIATE</span> / <span className="font-mono">_INT</span>{' '}
+                        AutoCAD R12 layers (≤31 chars) with AutoCAD colors.
                       </div>
                     </div>
-                    <div className="flex flex-wrap gap-4 pt-0.5">
+                    <div className="flex flex-wrap gap-x-4 gap-y-2 pt-0.5">
                       <label className="flex items-center gap-2 text-[11px] text-slate-700 dark:text-slate-300 cursor-pointer">
                         <input
                           type="checkbox"
@@ -998,13 +1072,36 @@ export const ExportDialogModal: React.FC<ExportDialogModalProps> = ({
                       <label className="flex items-center gap-2 text-[11px] text-slate-700 dark:text-slate-300 cursor-pointer">
                         <input
                           type="checkbox"
+                          checked={dxfIncludeContourLabels}
+                          onChange={(e) => setDxfIncludeContourLabels(e.target.checked)}
+                          className="accent-emerald-600"
+                        />
+                        <span>Include contour elevation labels</span>
+                      </label>
+                      <label className="flex items-center gap-2 text-[11px] text-slate-700 dark:text-slate-300 cursor-pointer">
+                        <input
+                          type="checkbox"
                           checked={dxfIncludeLabels}
                           onChange={(e) => setDxfIncludeLabels(e.target.checked)}
                           className="accent-emerald-600"
                         />
-                        <span>Include elevation &amp; feature TEXT labels</span>
+                        <span>Include other feature TEXT labels</span>
                       </label>
                     </div>
+                    {dxfProgress && (
+                      <div className="space-y-1 pt-1">
+                        <div className="flex items-center justify-between text-[10.5px] font-mono text-emerald-700 dark:text-emerald-400 tabular-nums">
+                          <span>{dxfProgress.stage}</span>
+                          <span>{Math.round(dxfProgress.percent)}%</span>
+                        </div>
+                        <div className="h-1.5 w-full rounded bg-slate-200 dark:bg-slate-800 overflow-hidden">
+                          <div
+                            className="h-full bg-emerald-500 transition-all duration-150"
+                            style={{ width: `${Math.max(2, Math.min(100, Math.round(dxfProgress.percent)))}%` }}
+                          />
+                        </div>
+                      </div>
+                    )}
                   </div>
                 )}
               </div>
@@ -1538,22 +1635,87 @@ export const ExportDialogModal: React.FC<ExportDialogModalProps> = ({
                   </span>
                 </div>
 
+                {activeBasemapNativeInfo &&
+                  mbtilesMaxZoom > activeBasemapNativeInfo.maxNativeZoom && (
+                    <div className="flex items-start justify-between gap-2 p-2 rounded bg-sky-50 dark:bg-sky-950/40 border border-sky-300 dark:border-sky-800 text-[11px] text-sky-900 dark:text-sky-200">
+                      <span>
+                        <strong>Over-zoom notice:</strong> Active basemap (
+                        {activeBasemapNativeInfo.layerName}) has native tiles up to{' '}
+                        <span className="font-mono font-semibold">
+                          z{activeBasemapNativeInfo.maxNativeZoom}
+                        </span>
+                        . Exporting to{' '}
+                        <span className="font-mono font-semibold">z{mbtilesMaxZoom}</span> upscales
+                        each native tile{' '}
+                        {Math.pow(
+                          4,
+                          mbtilesMaxZoom - activeBasemapNativeInfo.maxNativeZoom
+                        ).toLocaleString()}
+                        × without adding new basemap detail.
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const targetMax = activeBasemapNativeInfo.maxNativeZoom;
+                          setMbtilesMaxZoom(targetMax);
+                          if (mbtilesMinZoom > targetMax) {
+                            setMbtilesMinZoom(Math.max(MBTILES_MIN_ZOOM, targetMax - 2));
+                          }
+                        }}
+                        className="shrink-0 px-2 py-1 rounded font-mono text-[10.5px] font-semibold bg-sky-600 hover:bg-sky-700 text-white"
+                      >
+                        Match z{activeBasemapNativeInfo.maxNativeZoom}
+                      </button>
+                    </div>
+                  )}
+
                 {mbtilesEstimate.totalTiles >= MBTILES_LARGE_EXPORT_ADVISORY_TILES && (
-                  <div className="flex items-start gap-2 p-2 rounded bg-amber-50 dark:bg-amber-950/40 border border-amber-300 dark:border-amber-800 text-[11px] text-amber-800 dark:text-amber-200">
-                    <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5 text-amber-500" />
-                    <span>
-                      Large MBTiles pyramid ({mbtilesEstimate.totalTiles.toLocaleString()} tiles, {mbtilesEstSizeLabel} est.).
-                      No tile cap is enforced—export will process in chunked batches (JPG is ~3× smaller than PNG for large archives) and can be cancelled anytime.
-                    </span>
+                  <div className="space-y-2 p-2 rounded bg-amber-50 dark:bg-amber-950/40 border border-amber-300 dark:border-amber-800 text-[11px] text-amber-800 dark:text-amber-200">
+                    <div className="flex items-start gap-2">
+                      <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5 text-amber-500" />
+                      <span>
+                        Large MBTiles pyramid ({mbtilesEstimate.totalTiles.toLocaleString()} tiles,{' '}
+                        {mbtilesEstSizeLabel} est.). Every source tile is strictly verified and
+                        retried before packing so no blank or blurry tiles are written.{' '}
+                        {mbtilesNeedsSplit
+                          ? 'Because browsers cap single in-memory SQLite files around ~1 GB, automatic multi-part splitting is enabled below.'
+                          : 'Export runs in verified batches and can be cancelled anytime.'}
+                      </span>
+                    </div>
+                    {mbtilesNeedsSplit && (
+                      <label className="flex items-center gap-2 pt-1 border-t border-amber-200 dark:border-amber-800/70 cursor-pointer select-none">
+                        <input
+                          type="checkbox"
+                          checked={mbtilesAutoSplit}
+                          onChange={(e) => setMbtilesAutoSplit(e.target.checked)}
+                          className="accent-emerald-600"
+                        />
+                        <span className="text-[11px] font-medium">
+                          Auto-split into safe ~480 MB <span className="font-mono">.mbtiles</span>{' '}
+                          parts (recommended for &gt;750 MB exports)
+                        </span>
+                      </label>
+                    )}
                   </div>
                 )}
 
                 {mbtilesProgress && (
-                  <div className="space-y-1">
-                    <div className="flex items-center justify-between text-[10.5px] font-mono text-emerald-700 dark:text-emerald-400 tabular-nums">
-                      <span>Packing SQLite .mbtiles (zoom {mbtilesProgress.z})...</span>
-                      <span>
-                        {mbtilesProgress.done.toLocaleString()} / {mbtilesProgress.total.toLocaleString()} tiles
+                  <div className="space-y-1.5 p-2 rounded bg-slate-50 dark:bg-slate-900/80 border border-slate-200 dark:border-slate-800">
+                    <div className="flex items-center justify-between gap-2 text-[10.5px] font-mono text-emerald-700 dark:text-emerald-400 tabular-nums">
+                      <span className="truncate">
+                        {mbtilesProgress.stage}
+                        {mbtilesProgress.partIndex > 1 ? ` · Part ${mbtilesProgress.partIndex}` : ''}
+                      </span>
+                      <span className="shrink-0">
+                        {mbtilesProgress.done.toLocaleString()} /{' '}
+                        {mbtilesProgress.total.toLocaleString()} (
+                        {Math.min(
+                          100,
+                          Math.round(
+                            (mbtilesProgress.done / Math.max(1, mbtilesProgress.total)) * 100
+                          )
+                        )}
+                        %)
                       </span>
                     </div>
                     <div className="h-1.5 w-full rounded bg-slate-200 dark:bg-slate-800 overflow-hidden">
@@ -1562,10 +1724,47 @@ export const ExportDialogModal: React.FC<ExportDialogModalProps> = ({
                         style={{
                           width: `${Math.min(
                             100,
-                            Math.round((mbtilesProgress.done / Math.max(1, mbtilesProgress.total)) * 100)
+                            Math.round(
+                              (mbtilesProgress.done / Math.max(1, mbtilesProgress.total)) * 100
+                            )
                           )}%`,
                         }}
                       />
+                    </div>
+                    <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-0.5 text-[10px] font-mono text-slate-500 dark:text-slate-400 tabular-nums">
+                      <span>
+                        Packed:{' '}
+                        <strong className="text-slate-700 dark:text-slate-200">
+                          {mbtilesProgress.bytesWritten >= 1024 * 1024
+                            ? `${(mbtilesProgress.bytesWritten / (1024 * 1024)).toFixed(1)} MB`
+                            : `${Math.max(1, Math.round(mbtilesProgress.bytesWritten / 1024))} KB`}
+                        </strong>
+                        {' · '}Verified: {mbtilesProgress.loadedSourceTiles.toLocaleString()}
+                        {mbtilesProgress.retriedSourceTiles > 0
+                          ? ` · Retried: ${mbtilesProgress.retriedSourceTiles.toLocaleString()}`
+                          : ''}
+                        {mbtilesProgress.failedSourceTiles > 0
+                          ? ` · Fallback: ${mbtilesProgress.failedSourceTiles.toLocaleString()}`
+                          : ''}
+                      </span>
+                      <span>
+                        {mbtilesProgress.tilesPerSec > 0
+                          ? `${mbtilesProgress.tilesPerSec.toFixed(1)} tiles/s`
+                          : 'Warming up...'}
+                        {mbtilesProgress.etaSec !== null && mbtilesProgress.etaSec > 1
+                          ? ` · ETA ${
+                              mbtilesProgress.etaSec >= 3600
+                                ? `${Math.floor(mbtilesProgress.etaSec / 3600)}h ${Math.round(
+                                    (mbtilesProgress.etaSec % 3600) / 60
+                                  )}m`
+                                : mbtilesProgress.etaSec >= 60
+                                  ? `${Math.floor(mbtilesProgress.etaSec / 60)}m ${Math.round(
+                                      mbtilesProgress.etaSec % 60
+                                    )}s`
+                                  : `${Math.round(mbtilesProgress.etaSec)}s`
+                            }`
+                          : ''}
+                      </span>
                     </div>
                   </div>
                 )}
@@ -1618,9 +1817,11 @@ export const ExportDialogModal: React.FC<ExportDialogModalProps> = ({
                 {busy
                   ? format === 'mbtiles'
                     ? 'Building .mbtiles...'
-                    : jpegProgress
-                      ? `Encoding JPEG (${jpegProgress.percent}%)...`
-                      : 'Rendering & Exporting...'
+                    : dxfProgress
+                      ? `Writing DXF (${Math.round(dxfProgress.percent)}%)...`
+                      : jpegProgress
+                        ? `Encoding JPEG (${jpegProgress.percent}%)...`
+                        : 'Rendering & Exporting...'
                   : format === 'mbtiles'
                     ? 'Export .mbtiles'
                     : `Export ${format.toUpperCase()}`}

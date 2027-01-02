@@ -1,7 +1,12 @@
-import React, { useEffect, useMemo, useState } from 'react';
-import { Globe, Layers, Mountain, Pentagon, SquareDashed, X } from 'lucide-react';
-import type { BBox, ContourRequest, CropPolygonMask, GISLayer } from '../gis/types';
-import { generateContours3DEP } from '../gis/elevation';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { Globe, Layers, Mountain, Pentagon, SlidersHorizontal, SquareDashed, X } from 'lucide-react';
+import type { BBox, ContourProgress, ContourRequest, CropPolygonMask, GISLayer } from '../gis/types';
+import {
+  computeContourGridDimensions,
+  computeContourSurfaceSubdivision,
+  computeSimplificationToleranceM,
+  generateContours3DEP,
+} from '../gis/elevation';
 import { extractCropMaskOptions } from '../gis/polygonCrop';
 
 interface ContourModalProps {
@@ -24,6 +29,8 @@ interface ContourModalProps {
 
 const METRIC_PRESETS: number[] = [0.5, 1, 2, 5, 10, 20, 50];
 const IMPERIAL_PRESETS: number[] = [1, 2, 5, 10, 20, 40, 100];
+const METRIC_RES_PRESETS: number[] = [1, 2, 3, 5, 10, 20];
+const IMPERIAL_RES_PRESETS: number[] = [2, 3, 5, 10, 20, 50];
 
 const FT_PER_M = 3.280839895;
 
@@ -41,7 +48,6 @@ export const ContourModal: React.FC<ContourModalProps> = ({
   currentViewBBox,
   drawnBBox,
   offlineMode,
-  defaultUnit = 'm',
   initialCropMaskId,
   initialSourceLayerId = null,
   onChangeSourceLayerId,
@@ -128,13 +134,25 @@ export const ContourModal: React.FC<ContourModalProps> = ({
     [extentMode, cropMaskOptions, selectedCropId]
   );
 
-  const [intervalUnit, setIntervalUnit] = useState<'m' | 'ft'>(defaultUnit);
-  const [intervalValue, setIntervalValue] = useState<number>(defaultUnit === 'ft' ? 20 : 10);
+  const [activeTab, setActiveTab] = useState<'options' | 'simplification'>('options');
+  const [intervalUnit, setIntervalUnit] = useState<'m' | 'ft'>('ft');
+  const [intervalValue, setIntervalValue] = useState<number>(5);
   const [indexEvery, setIndexEvery] = useState<number>(5);
   const [smooth, setSmooth] = useState<boolean>(true);
+  const [gridResMode, setGridResMode] = useState<'auto' | 'custom'>('custom');
+  const [gridResUnit, setGridResUnit] = useState<'m' | 'ft'>('ft');
+  const [gridResValue, setGridResValue] = useState<number>(5);
+  const [demSmoothing, setDemSmoothing] = useState<'none' | 'light' | 'medium'>(() =>
+    initialHasMatchingGrid ? 'none' : 'light'
+  );
+  const [demInterpolation, setDemInterpolation] = useState<'cubic' | 'bilinear' | 'nearest'>('cubic');
+  const [simplification, setSimplification] = useState<number>(25);
+  const [preventCrossings, setPreventCrossings] = useState<boolean>(true);
+  const [discardShortClosed, setDiscardShortClosed] = useState<boolean>(true);
+  const [discardShortClosedLength, setDiscardShortClosedLength] = useState<number>(15);
   const [useLive3DEP, setUseLive3DEP] = useState<boolean>(!offlineMode);
-  const [minorColor, setMinorColor] = useState<string>('#c27849');
-  const [indexColor, setIndexColor] = useState<string>('#f59e0b');
+  const [minorColor, setMinorColor] = useState<string>('#999999');
+  const [indexColor, setIndexColor] = useState<string>('#656565');
   const [customNameEdited, setCustomNameEdited] = useState<boolean>(false);
 
   const buildDefaultLayerName = (
@@ -151,8 +169,8 @@ export const ContourModal: React.FC<ContourModalProps> = ({
     buildDefaultLayerName(
       initialHasMatchingGrid ? 'grid' : 'usgs-3dep',
       elevationGridLayers.find((l) => l.id === initialSourceLayerId)?.name,
-      defaultUnit === 'ft' ? 20 : 10,
-      defaultUnit
+      5,
+      'ft'
     )
   );
 
@@ -166,6 +184,23 @@ export const ContourModal: React.FC<ContourModalProps> = ({
 
   const [running, setRunning] = useState(false);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
+  const [contourProgress, setContourProgress] = useState<ContourProgress | null>(null);
+  const abortRef = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    return () => {
+      abortRef.current?.abort();
+    };
+  }, []);
+
+  const handleCancelOrClose = () => {
+    if (running && abortRef.current) {
+      abortRef.current.abort();
+      setStatusMsg('Cancelling contour generation...');
+      return;
+    }
+    onClose();
+  };
 
   const activeBBox: BBox =
     extentMode === 'polygon' && activeCropMask
@@ -176,7 +211,23 @@ export const ContourModal: React.FC<ContourModalProps> = ({
           ? selectedGridLayer.elevationGrid.bbox
           : currentViewBBox;
 
+  const gridEstimate = useMemo(
+    () =>
+      computeContourGridDimensions(activeBBox, {
+        gridResolutionValue: gridResMode === 'custom' ? Math.max(0.1, Number(gridResValue) || 1) : null,
+        gridResolutionUnit: gridResUnit,
+        sourceGrid: sourceMode === 'grid' ? selectedGridLayer?.elevationGrid ?? null : null,
+      }),
+    [activeBBox, gridResMode, gridResValue, gridResUnit, sourceMode, selectedGridLayer?.elevationGrid]
+  );
+
+  const simplificationTolM = useMemo(
+    () => computeSimplificationToleranceM(simplification, gridEstimate.cellSizeM),
+    [simplification, gridEstimate.cellSizeM]
+  );
+
   const activePresets = intervalUnit === 'ft' ? IMPERIAL_PRESETS : METRIC_PRESETS;
+  const activeResPresets = gridResUnit === 'ft' ? IMPERIAL_RES_PRESETS : METRIC_RES_PRESETS;
 
   const applyPreset = (value: number, unit: 'm' | 'ft') => {
     setIntervalValue(value);
@@ -207,21 +258,24 @@ export const ContourModal: React.FC<ContourModalProps> = ({
   };
 
   const handleGenerate = async () => {
+    const abortCtrl = new AbortController();
+    abortRef.current = abortCtrl;
     setRunning(true);
-    setStatusMsg(
-      sourceMode === 'grid' && selectedGridLayer
-        ? `Extracting contours from "${selectedGridLayer.name}"...`
-        : 'Querying USGS 1m 3DEP elevation grid & running Marching Squares...'
-    );
+    setStatusMsg(null);
+    setContourProgress({
+      percent: 2,
+      stage:
+        sourceMode === 'grid' && selectedGridLayer
+          ? `Preparing "${selectedGridLayer.name}" (${gridEstimate.cols}×${gridEstimate.rows} grid)...`
+          : `Querying USGS 1m 3DEP DEM (${gridEstimate.cols}×${gridEstimate.rows} · ${gridEstimate.cellSizeM.toFixed(1)}m/cell)...`,
+    });
     try {
       if (sourceMode === 'grid' && !selectedGridLayer?.elevationGrid) {
         setStatusMsg('Select a loaded Elevation Grid layer first, or switch to USGS 3DEP 1m.');
-        setRunning(false);
         return;
       }
       if (extentMode === 'polygon' && !activeCropMask) {
         setStatusMsg('Select a crop polygon or click "Draw Crop Polygon on Map" first.');
-        setRunning(false);
         return;
       }
       const req: ContourRequest = {
@@ -237,15 +291,38 @@ export const ContourModal: React.FC<ContourModalProps> = ({
         cropPolygon: activeCropMask,
         sourceGrid: sourceMode === 'grid' ? selectedGridLayer?.elevationGrid ?? null : null,
         sourceLabel: sourceMode === 'grid' ? selectedGridLayer?.name : undefined,
+        gridResolutionValue:
+          gridResMode === 'custom' ? Math.max(0.1, Number(gridResValue) || 1) : null,
+        gridResolutionUnit: gridResUnit,
+        demSmoothing,
+        demInterpolation,
+        simplification,
+        preventSimplificationCrossings: preventCrossings,
+        discardShortClosedLength: discardShortClosed
+          ? Math.max(0, Number(discardShortClosedLength) || 0)
+          : 0,
+        discardShortClosedUnit: intervalUnit,
+        onProgress: (p) => setContourProgress(p),
+        signal: abortCtrl.signal,
       };
       const res = await generateContours3DEP(req);
       if (res.features.length === 0) {
         setStatusMsg(
-          'No contour lines matched the chosen interval in this area. Try a smaller contour interval.'
+          'No contour lines matched the chosen interval in this area. Try a smaller contour interval or lower the closed-contour discard threshold.'
         );
-        setRunning(false);
         return;
       }
+
+      const reducedPct =
+        res.rawVertexCount > 0 && res.finalVertexCount < res.rawVertexCount
+          ? Math.round(((res.rawVertexCount - res.finalVertexCount) / res.rawVertexCount) * 100)
+          : 0;
+      const simpTolText =
+        res.simplificationTolM > 0
+          ? intervalUnit === 'ft'
+            ? `${(res.simplificationTolM * FT_PER_M).toFixed(2)} ft`
+            : `${res.simplificationTolM.toFixed(2)} m`
+          : 'Off (Exact)';
 
       const newLayer: GISLayer = {
         id: `contours-${Date.now()}`,
@@ -293,11 +370,20 @@ export const ContourModal: React.FC<ContourModalProps> = ({
         },
         metadata: {
           elevationSource: res.source,
+          contourInterval: `${req.intervalValue} ${req.intervalUnit}`,
           elevationRange:
             intervalUnit === 'ft'
               ? `${Math.round(res.minM * FT_PER_M)}ft – ${Math.round(res.maxM * FT_PER_M)}ft`
               : `${res.minM.toFixed(1)}m – ${res.maxM.toFixed(1)}m`,
           gridResolution: res.gridSize,
+          simplification:
+            simplification > 0
+              ? `${simplification}% (${simpTolText}, ${reducedPct}% fewer vertices${preventCrossings ? ', non-crossing' : ''})`
+              : 'Off (Exact)',
+          vertices: res.finalVertexCount.toLocaleString(),
+          ...(res.discardedClosedCount > 0
+            ? { discardedShortLoops: String(res.discardedClosedCount) }
+            : {}),
           ...(activeCropMask ? { cropBoundary: activeCropMask.label } : {}),
         },
       };
@@ -305,14 +391,24 @@ export const ContourModal: React.FC<ContourModalProps> = ({
         intervalUnit === 'ft'
           ? `${Math.round(res.minM * FT_PER_M)}ft–${Math.round(res.maxM * FT_PER_M)}ft`
           : `${res.minM.toFixed(1)}m–${res.maxM.toFixed(1)}m`;
+      const simpSummary =
+        reducedPct > 0 ? ` · ${res.finalVertexCount.toLocaleString()} verts (-${reducedPct}%)` : '';
+      const discardSummary =
+        res.discardedClosedCount > 0 ? ` · ${res.discardedClosedCount} tiny rings discarded` : '';
       onAddContourLayer(
         newLayer,
-        `Generated ${res.features.length} contour lines${activeCropMask ? ` cropped to "${activeCropMask.label}"` : ''} (${res.source}, ${rangeSummary})`
+        `Generated ${res.features.length.toLocaleString()} contour lines at ${req.intervalValue} ${req.intervalUnit} interval${activeCropMask ? ` cropped to "${activeCropMask.label}"` : ''} (${res.source}, ${rangeSummary}${simpSummary}${discardSummary})`
       );
       onClose();
     } catch (err) {
-      setStatusMsg(err instanceof Error ? err.message : 'Failed to generate contours.');
+      if (err instanceof DOMException && err.name === 'AbortError') {
+        setStatusMsg('Contour generation cancelled.');
+      } else {
+        setStatusMsg(err instanceof Error ? err.message : 'Failed to generate contours.');
+      }
     } finally {
+      abortRef.current = null;
+      setContourProgress(null);
       setRunning(false);
     }
   };
@@ -329,14 +425,53 @@ export const ContourModal: React.FC<ContourModalProps> = ({
           </div>
           <button
             type="button"
-            onClick={onClose}
+            onClick={handleCancelOrClose}
             className="p-1 rounded text-slate-500 hover:text-slate-900 dark:hover:text-white"
           >
             <X className="w-4 h-4" />
           </button>
         </div>
 
+        {/* Global Mapper-style Tabs */}
+        <div className="px-4 pt-2 flex items-center gap-1 border-b border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-[#171f2c] shrink-0">
+          <button
+            type="button"
+            onClick={() => setActiveTab('options')}
+            className={`px-3 py-1.5 text-xs font-semibold rounded-t border-b-2 transition-colors flex items-center gap-1.5 ${
+              activeTab === 'options'
+                ? 'border-emerald-500 text-emerald-700 dark:text-emerald-300 bg-white dark:bg-[#151c27]'
+                : 'border-transparent text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+            }`}
+          >
+            <Mountain className="w-3.5 h-3.5" />
+            Contour Options
+          </button>
+          <button
+            type="button"
+            onClick={() => setActiveTab('simplification')}
+            className={`px-3 py-1.5 text-xs font-semibold rounded-t border-b-2 transition-colors flex items-center gap-1.5 ${
+              activeTab === 'simplification'
+                ? 'border-emerald-500 text-emerald-700 dark:text-emerald-300 bg-white dark:bg-[#151c27]'
+                : 'border-transparent text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+            }`}
+          >
+            <SlidersHorizontal className="w-3.5 h-3.5" />
+            Simplification
+            <span
+              className={`ml-0.5 px-1.5 py-0.2 rounded text-[10px] font-mono ${
+                simplification > 0 || discardShortClosed
+                  ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                  : 'bg-slate-200/80 dark:bg-slate-800 text-slate-500 dark:text-slate-400'
+              }`}
+            >
+              {simplification > 0 ? `${simplification}%` : 'Exact'}
+            </span>
+          </button>
+        </div>
+
         <div className="p-4 space-y-4 text-xs overflow-y-auto">
+          {activeTab === 'options' && (
+            <>
           {/* Elevation Source Selector */}
           <div className="space-y-2">
             <label className="block font-medium text-slate-700 dark:text-slate-200">
@@ -591,6 +726,154 @@ export const ContourModal: React.FC<ContourModalProps> = ({
             </div>
           </div>
 
+          {/* DEM Grid Resolution & Surface Quality */}
+          <div className="space-y-2 p-2.5 rounded bg-slate-50 dark:bg-slate-900/70 border border-slate-200 dark:border-slate-800">
+            <div className="flex items-center justify-between gap-2">
+              <label className="font-medium text-slate-700 dark:text-slate-200">
+                DEM Sampling Grid Resolution
+              </label>
+              <div className="inline-flex rounded border border-slate-300 dark:border-slate-700 overflow-hidden text-[11px]">
+                <button
+                  type="button"
+                  onClick={() => setGridResMode('auto')}
+                  className={`px-2 py-0.5 font-medium ${
+                    gridResMode === 'auto'
+                      ? 'bg-emerald-600 text-white'
+                      : 'bg-white dark:bg-slate-950 text-slate-600 dark:text-slate-300'
+                  }`}
+                >
+                  Auto
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setGridResMode('custom')}
+                  className={`px-2 py-0.5 font-medium ${
+                    gridResMode === 'custom'
+                      ? 'bg-emerald-600 text-white'
+                      : 'bg-white dark:bg-slate-950 text-slate-600 dark:text-slate-300'
+                  }`}
+                >
+                  Custom
+                </button>
+              </div>
+            </div>
+
+            {gridResMode === 'custom' && (
+              <div className="space-y-2 pt-0.5">
+                <div className="flex flex-wrap gap-1">
+                  {activeResPresets.map((val) => (
+                    <button
+                      key={`res-${val}-${gridResUnit}`}
+                      type="button"
+                      onClick={() => setGridResValue(val)}
+                      className={`px-2 py-0.5 rounded border font-mono text-[10.5px] ${
+                        gridResValue === val
+                          ? 'bg-emerald-600 text-white border-emerald-500'
+                          : 'bg-white dark:bg-slate-950 border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-200'
+                      }`}
+                    >
+                      {val} {gridResUnit}
+                    </button>
+                  ))}
+                </div>
+                <div className="grid grid-cols-2 gap-2">
+                  <label className="space-y-1">
+                    <span className="text-[11px] text-slate-500 dark:text-slate-400">
+                      Cell Spacing ({gridResUnit})
+                    </span>
+                    <input
+                      type="number"
+                      min={0.25}
+                      step="any"
+                      value={gridResValue}
+                      onChange={(e) => setGridResValue(Number(e.target.value))}
+                      className="w-full px-2 py-1 rounded bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 font-mono tabular-nums"
+                    />
+                  </label>
+                  <label className="space-y-1">
+                    <span className="text-[11px] text-slate-500 dark:text-slate-400">
+                      Resolution Unit
+                    </span>
+                    <select
+                      value={gridResUnit}
+                      onChange={(e) => setGridResUnit(e.target.value as 'm' | 'ft')}
+                      className="w-full px-2 py-1 rounded bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700"
+                    >
+                      <option value="m">Meters (m)</option>
+                      <option value="ft">Feet (ft)</option>
+                    </select>
+                  </label>
+                </div>
+              </div>
+            )}
+
+            <div className="grid grid-cols-2 gap-2 pt-0.5">
+              <label className="space-y-1">
+                <span className="text-[11px] text-slate-500 dark:text-slate-400">
+                  DEM Surface Pre-Smoothing
+                </span>
+                <select
+                  value={demSmoothing}
+                  onChange={(e) => setDemSmoothing(e.target.value as 'none' | 'light' | 'medium')}
+                  className="w-full px-2 py-1 rounded bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 text-[11px]"
+                >
+                  <option value="none">None (Raw DEM)</option>
+                  <option value="light">Light (3×3 Gaussian)</option>
+                  <option value="medium">Medium (5×5 Smooth)</option>
+                </select>
+              </label>
+              {sourceMode === 'usgs-3dep' ? (
+                <label className="space-y-1">
+                  <span className="text-[11px] text-slate-500 dark:text-slate-400">
+                    3DEP Resampling
+                  </span>
+                  <select
+                    value={demInterpolation}
+                    onChange={(e) =>
+                      setDemInterpolation(e.target.value as 'cubic' | 'bilinear' | 'nearest')
+                    }
+                    className="w-full px-2 py-1 rounded bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 text-[11px]"
+                  >
+                    <option value="cubic">Cubic Convolution (Smoothest)</option>
+                    <option value="bilinear">Bilinear Interpolation</option>
+                    <option value="nearest">Nearest Neighbor (Raw)</option>
+                  </select>
+                </label>
+              ) : (
+                <div className="space-y-1">
+                  <span className="text-[11px] text-slate-500 dark:text-slate-400">
+                    Resampling Method
+                  </span>
+                  <div className="px-2 py-1 rounded bg-slate-100 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 text-[11px] text-slate-600 dark:text-slate-400">
+                    Bilinear (Sub-pixel)
+                  </div>
+                </div>
+              )}
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-1.5 pt-0.5 text-[10.5px] font-mono tabular-nums text-slate-600 dark:text-slate-400">
+              <span>
+                DEM: <strong className="text-slate-800 dark:text-slate-200">{gridEstimate.cols}×{gridEstimate.rows}</strong>
+                {(() => {
+                  const sub = computeContourSurfaceSubdivision(gridEstimate.cols, gridEstimate.rows, smooth);
+                  return sub > 1 ? (
+                    <span className="text-emerald-600 dark:text-emerald-400">
+                      {' '}→ {(gridEstimate.cols - 1) * sub + 1}×{(gridEstimate.rows - 1) * sub + 1} ({sub}× cubic)
+                    </span>
+                  ) : null;
+                })()}
+              </span>
+              <span>
+                DEM cell: <strong className="text-slate-800 dark:text-slate-200">{gridEstimate.cellSizeFt.toFixed(1)} ft</strong> ({gridEstimate.cellSizeM.toFixed(2)} m)
+              </span>
+            </div>
+            {gridEstimate.wasClamped && (
+              <div className="text-[10.5px] text-amber-700 dark:text-amber-300 leading-snug">
+                Area is large for the requested spacing — capped to {gridEstimate.maxAxisCap} px/axis for browser speed. Draw a smaller box or crop polygon for finer native 1m spacing.
+              </div>
+            )}
+          </div>
+
           {/* Styling & Smoothing */}
           <div className="grid grid-cols-2 gap-3">
             <label className="space-y-1">
@@ -635,7 +918,7 @@ export const ContourModal: React.FC<ContourModalProps> = ({
                 className="accent-emerald-600"
               />
               <span className="text-slate-700 dark:text-slate-200">
-                Apply Chaikin cartographic smoothing
+                Smooth contours via Monotone Bicubic Surface Refinement (parallel &amp; non-crossing)
               </span>
             </label>
             {sourceMode === 'usgs-3dep' && (
@@ -653,8 +936,252 @@ export const ContourModal: React.FC<ContourModalProps> = ({
               </label>
             )}
           </div>
+            </>
+          )}
 
-          {statusMsg && (
+          {activeTab === 'simplification' && (
+            <div className="space-y-4">
+              {/* Simplification Slider (Global Mapper Style) */}
+              <div className="p-3 rounded bg-slate-50 dark:bg-slate-900/75 border border-slate-200 dark:border-slate-800 space-y-3">
+                <div className="flex items-center justify-between gap-2">
+                  <div>
+                    <div className="font-semibold text-slate-800 dark:text-slate-100">
+                      Contour Line Simplification
+                    </div>
+                    <div className="text-[10.5px] text-slate-500 dark:text-slate-400">
+                      Move slider right to reduce vertices and file size via Douglas-Peucker generalization.
+                    </div>
+                  </div>
+                  <div className="px-2 py-0.5 rounded bg-emerald-500/10 border border-emerald-500/30 font-mono font-semibold text-emerald-700 dark:text-emerald-300 text-[11px] tabular-nums shrink-0">
+                    {simplification === 0 ? '0% (Exact)' : `${simplification}%`}
+                  </div>
+                </div>
+
+                {/* Slider + End Labels */}
+                <div className="space-y-1.5">
+                  <input
+                    type="range"
+                    min={0}
+                    max={100}
+                    step={1}
+                    value={simplification}
+                    onChange={(e) => setSimplification(Number(e.target.value))}
+                    className="w-full accent-emerald-600 cursor-pointer"
+                  />
+                  <div className="flex items-center justify-between text-[10.5px] text-slate-500 dark:text-slate-400">
+                    <span>← Less Simplification (More Vertices)</span>
+                    <span>More Simplification (Fewer Vertices) →</span>
+                  </div>
+                </div>
+
+                {/* Quick Presets */}
+                <div className="flex flex-wrap gap-1.5">
+                  {[
+                    { label: 'Exact (0%)', value: 0 },
+                    { label: 'Light (15%)', value: 15 },
+                    { label: 'Default (25%)', value: 25 },
+                    { label: 'Moderate (40%)', value: 40 },
+                    { label: 'Heavy (70%)', value: 70 },
+                    { label: 'Max (100%)', value: 100 },
+                  ].map((p) => (
+                    <button
+                      key={p.value}
+                      type="button"
+                      onClick={() => setSimplification(p.value)}
+                      className={`px-2 py-1 rounded border text-[10.5px] font-medium transition-colors ${
+                        simplification === p.value
+                          ? 'bg-emerald-600 text-white border-emerald-500'
+                          : 'bg-white dark:bg-slate-950 border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800'
+                      }`}
+                    >
+                      {p.label}
+                    </button>
+                  ))}
+                </div>
+
+                {/* Live Tolerance Readout */}
+                <div className="grid grid-cols-2 gap-2 pt-1 text-[10.5px] font-mono tabular-nums">
+                  <div className="px-2.5 py-1.5 rounded bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-800">
+                    <div className="text-[10px] text-slate-500 dark:text-slate-400 font-sans">
+                      Lateral Tolerance
+                    </div>
+                    <div className="text-slate-800 dark:text-slate-100 font-semibold">
+                      {simplification === 0
+                        ? '0.00 ft (0.00 m)'
+                        : `${(simplificationTolM * FT_PER_M).toFixed(2)} ft (${simplificationTolM.toFixed(2)} m)`}
+                    </div>
+                  </div>
+                  <div className="px-2.5 py-1.5 rounded bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-800">
+                    <div className="text-[10px] text-slate-500 dark:text-slate-400 font-sans">
+                      Relative to DEM Cell
+                    </div>
+                    <div className="text-slate-800 dark:text-slate-100 font-semibold">
+                      {simplification === 0
+                        ? '0% (Collinear only)'
+                        : `${Math.round((simplificationTolM / Math.max(0.01, gridEstimate.cellSizeM)) * 100)}% of cell`}
+                    </div>
+                  </div>
+                </div>
+
+                {/* Live Visual Vertex-Density Schematic */}
+                {(() => {
+                  const fullPts: Array<[number, number]> = [
+                    [14, 52], [32, 46], [52, 34], [74, 21], [98, 14], [124, 15],
+                    [148, 23], [172, 37], [196, 48], [220, 52], [244, 46], [268, 35],
+                    [292, 24], [316, 18], [340, 22], [364, 34], [386, 47],
+                  ];
+                  const keepIndices =
+                    simplification === 0
+                      ? fullPts.map((_, idx) => idx)
+                      : simplification <= 20
+                        ? [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16].filter(
+                            (idx) => idx === 0 || idx === 16 || idx % 2 === 0 || idx === 4 || idx === 9
+                          )
+                        : simplification <= 50
+                          ? [0, 2, 4, 6, 9, 11, 13, 15, 16]
+                          : simplification <= 80
+                            ? [0, 4, 9, 13, 16]
+                            : [0, 4, 9, 13, 16].filter((i) => i !== 9);
+                  const shown = keepIndices.map((idx) => fullPts[idx]);
+                  const origPath = fullPts.map((p, i) => `${i === 0 ? 'M' : 'L'}${p[0]},${p[1]}`).join(' ');
+                  const simpPath = shown.map((p, i) => `${i === 0 ? 'M' : 'L'}${p[0]},${p[1]}`).join(' ');
+                  return (
+                    <div className="p-2 rounded bg-slate-900/95 border border-slate-700/80 space-y-1">
+                      <div className="flex items-center justify-between text-[10px] text-slate-400">
+                        <span>Contour Vertex Preview</span>
+                        <span className="font-mono text-emerald-400">
+                          {shown.length} / {fullPts.length} vertices retained
+                        </span>
+                      </div>
+                      <svg viewBox="0 0 400 66" className="w-full h-14">
+                        <path
+                          d={origPath}
+                          fill="none"
+                          stroke="#475569"
+                          strokeWidth={1.2}
+                          strokeDasharray="3 3"
+                        />
+                        <path d={simpPath} fill="none" stroke="#f59e0b" strokeWidth={2} />
+                        {shown.map((p, i) => (
+                          <circle
+                            key={i}
+                            cx={p[0]}
+                            cy={p[1]}
+                            r={2.6}
+                            fill="#10b981"
+                            stroke="#0f172a"
+                            strokeWidth={0.8}
+                          />
+                        ))}
+                      </svg>
+                    </div>
+                  );
+                })()}
+
+                {/* Topology-Safe Highwall Guard */}
+                <label className="flex items-start gap-2 pt-1 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={preventCrossings}
+                    onChange={(e) => setPreventCrossings(e.target.checked)}
+                    className="accent-emerald-600 mt-0.5"
+                  />
+                  <div>
+                    <div className="font-medium text-slate-700 dark:text-slate-200">
+                      Prevent contour crossings on steep slopes &amp; highwalls (Topology-Safe)
+                    </div>
+                    <div className="text-[10.5px] text-slate-500 dark:text-slate-400">
+                      Automatically clamps local lateral deviation to ≤35% of neighboring contour spacing in steep areas while applying full simplification on gentler terrain.
+                    </div>
+                  </div>
+                </label>
+              </div>
+
+              {/* Discard Short Closed Contour Loops (Global Mapper Companion Option) */}
+              <div className="p-3 rounded bg-slate-50 dark:bg-slate-900/75 border border-slate-200 dark:border-slate-800 space-y-2.5">
+                <label className="flex items-start gap-2 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={discardShortClosed}
+                    onChange={(e) => setDiscardShortClosed(e.target.checked)}
+                    className="accent-emerald-600 mt-0.5"
+                  />
+                  <div>
+                    <div className="font-semibold text-slate-800 dark:text-slate-100">
+                      Discard Closed Contour Loops Shorter Than Threshold
+                    </div>
+                    <div className="text-[10.5px] text-slate-500 dark:text-slate-400">
+                      Removes tiny isolated closed rings caused by LiDAR micro-pits, rocks, or noise.
+                    </div>
+                  </div>
+                </label>
+
+                {discardShortClosed && (
+                  <div className="pl-5 space-y-2">
+                    <div className="flex items-center gap-2">
+                      <input
+                        type="number"
+                        min={1}
+                        step="any"
+                        value={discardShortClosedLength}
+                        onChange={(e) => setDiscardShortClosedLength(Number(e.target.value))}
+                        className="w-28 px-2 py-1 rounded bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 font-mono tabular-nums"
+                      />
+                      <span className="text-slate-600 dark:text-slate-400 font-medium">
+                        {intervalUnit === 'ft' ? 'feet (perimeter)' : 'meters (perimeter)'}
+                      </span>
+                    </div>
+                    <div className="flex flex-wrap gap-1">
+                      {(intervalUnit === 'ft' ? [15, 25, 50, 100, 250, 500] : [5, 10, 15, 30, 75, 150]).map(
+                        (v) => (
+                          <button
+                            key={v}
+                            type="button"
+                            onClick={() => setDiscardShortClosedLength(v)}
+                            className={`px-2 py-0.5 rounded border font-mono text-[10.5px] ${
+                              discardShortClosedLength === v
+                                ? 'bg-emerald-600 text-white border-emerald-500'
+                                : 'bg-white dark:bg-slate-950 border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-200'
+                            }`}
+                          >
+                            {v} {intervalUnit}
+                          </button>
+                        )
+                      )}
+                    </div>
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
+
+          {running && contourProgress && (
+            <div className="p-3 rounded bg-slate-100 dark:bg-slate-900 border border-emerald-500/40 space-y-1.5">
+              <div className="flex items-center justify-between gap-2 text-[11px] font-medium">
+                <span className="text-slate-800 dark:text-slate-100 truncate">
+                  {contourProgress.stage}
+                </span>
+                <span className="font-mono font-semibold text-emerald-700 dark:text-emerald-400 tabular-nums shrink-0">
+                  {Math.max(0, Math.min(100, Math.round(contourProgress.percent)))}%
+                </span>
+              </div>
+              <div className="h-2 w-full rounded bg-slate-200 dark:bg-slate-800 overflow-hidden">
+                <div
+                  className="h-full bg-emerald-500 transition-all duration-150"
+                  style={{
+                    width: `${Math.max(2, Math.min(100, Math.round(contourProgress.percent)))}%`,
+                  }}
+                />
+              </div>
+              {contourProgress.detail && (
+                <div className="text-[10.5px] font-mono text-slate-600 dark:text-slate-400 tabular-nums">
+                  {contourProgress.detail}
+                </div>
+              )}
+            </div>
+          )}
+
+          {statusMsg && !running && (
             <div className="p-2 rounded bg-slate-100 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 text-[11px] text-slate-600 dark:text-slate-300">
               {statusMsg}
             </div>
@@ -664,10 +1191,14 @@ export const ContourModal: React.FC<ContourModalProps> = ({
         <div className="px-4 py-3 flex items-center justify-end gap-2 border-t border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-[#1a2230] shrink-0">
           <button
             type="button"
-            onClick={onClose}
-            className="px-3 py-1.5 text-xs font-medium rounded border border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800"
+            onClick={handleCancelOrClose}
+            className={`px-3 py-1.5 text-xs font-medium rounded border ${
+              running
+                ? 'border-rose-500/60 bg-rose-50 dark:bg-rose-950/40 text-rose-700 dark:text-rose-300 hover:bg-rose-100 dark:hover:bg-rose-900/50'
+                : 'border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800'
+            }`}
           >
-            Cancel
+            {running ? 'Cancel Generation' : 'Cancel'}
           </button>
           <button
             type="button"
@@ -675,7 +1206,9 @@ export const ContourModal: React.FC<ContourModalProps> = ({
             onClick={handleGenerate}
             className="px-4 py-1.5 text-xs font-semibold rounded bg-emerald-600 hover:bg-emerald-700 text-white disabled:opacity-50"
           >
-            {running ? 'Generating...' : 'Generate Contours Layer'}
+            {running
+              ? `Generating (${Math.round(contourProgress?.percent ?? 0)}%)...`
+              : 'Generate Contours Layer'}
           </button>
         </div>
       </div>

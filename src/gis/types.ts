@@ -244,6 +244,15 @@ export interface CropPolygonMask {
   featureId?: string;
 }
 
+export interface ContourProgress {
+  /** 0..100 overall progress percentage */
+  percent: number;
+  /** Short stage description (e.g. 'Querying USGS 3DEP 1m DEM...', 'Extracting contours...') */
+  stage: string;
+  /** Optional live counter detail (e.g. '448 / 1,050 levels · 142,800 verts') */
+  detail?: string;
+}
+
 export interface ContourRequest {
   bbox: BBox;
   intervalValue: number;
@@ -259,6 +268,25 @@ export interface ContourRequest {
   sourceGrid?: ElevationGridData | null;
   /** Human-readable name for the source elevation grid */
   sourceLabel?: string;
+  /** Optional custom DEM grid spacing in ground units (m or ft) for contour extraction */
+  gridResolutionValue?: number | null;
+  gridResolutionUnit?: 'm' | 'ft';
+  /** Optional DEM surface pre-smoothing before Marching Squares ('none' | 'light' | 'medium') */
+  demSmoothing?: 'none' | 'light' | 'medium';
+  /** Optional DEM resampling interpolation ('cubic' | 'bilinear' | 'nearest') */
+  demInterpolation?: 'cubic' | 'bilinear' | 'nearest';
+  /** Global Mapper-style contour simplification slider (0 = exact/off .. 100 = max vertex reduction) */
+  simplification?: number;
+  /** Clamp local simplification tolerance on steep slopes/highwalls so adjacent contours never cross (default true) */
+  preventSimplificationCrossings?: boolean;
+  /** Optional minimum perimeter length for closed contour rings (shorter rings are discarded) */
+  discardShortClosedLength?: number;
+  /** Unit for discardShortClosedLength ('m' | 'ft', defaults to intervalUnit) */
+  discardShortClosedUnit?: 'm' | 'ft';
+  /** Live progress callback for ContourModal loading bar */
+  onProgress?: (progress: ContourProgress) => void;
+  /** Optional AbortSignal to cancel long high-density contour runs cleanly */
+  signal?: AbortSignal;
 }
 
 export interface ProfileSample {

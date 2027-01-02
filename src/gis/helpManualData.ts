@@ -84,7 +84,17 @@ export const MANUAL_CHANGELOG: Array<{ date: string; summary: string }> = [
   {
     date: 'Current Release',
     summary:
-      'Added interactive Help Manual & Engineering Calculations Guide with worked formulas and diagrams; added USGS 3DEP WMS degraded-tile quality self-healing; removed the 600-tile MBTiles export cap (full z0–z22).',
+      'Replaced the USGS 3DEP 1m Elevation WMS catalog option with the USGS Hillshade Multidirectional XYZ tile layer, and rebuilt the MBTiles 1.3 exporter for 100% verified multi-layer tile packing: every underlying XYZ, 3DEP ImageServer (USGS Hillshade Multidirectional), WMS, and local MBTiles source tile is now strictly awaited, decoded, pinned against LRU eviction, and retried through 1m blurry-tile quality self-healing before compositing—eliminating missing or blurry zoomed-in hillshade tiles even when never pre-cached on screen. Added adaptive 4×4 chunks for dynamic ImageServer/WMS layers, exact crop-polygon tile skipping, non-throttled MessageChannel yielding, over-zoom basemap notices, live packed-MB / verified-tile / speed / ETA readouts, and automatic ~480 MB multi-part .mbtiles splitting for >750 MB exports.',
+  },
+  {
+    date: 'Large-Area Contour & DXF Update',
+    summary:
+      'Engineered large-area 1,500+ acre 1 ft contour performance: added Elevation-Band Streaming contour extraction with a live progress bar and active Cancel button, zero-string integer stitching, Multi-LOD pyramid 2D canvas rendering for smooth 60 FPS panning/zooming, and a chunked streaming AutoCAD R12 DXF Blob exporter (with live progress bar) that handles multi-million-vertex contour files without memory crashes. Updated Contour Generator defaults to 5 ft interval, 5 ft DEM sampling resolution, 25% simplification, 15 ft short closed-loop discard, and clean CAD gray styling (Intermediate RGB 153,153,153 / Index RGB 101,101,101).',
+  },
+  {
+    date: 'Contour Engine & CAD Update',
+    summary:
+      'Added a Global Mapper-style Simplification tab to the Contour Generator (0–100% Douglas-Peucker vertex-reduction slider with live lateral tolerance readout, Slope-Aware Topology-Safe Highwall Guard that prevents crossings on steep cliffs, and Discard Short Closed Contour Loops filter); upgraded Contour Generator to Monotone Bicubic (PCHIP) Surface Refinement + CONREC 4-Triangle Marching Triangles with up to 5,000 exact contour levels; added independent "Include contour elevation labels" toggle for AutoCAD DXF export and fixed DWG TrueView R12 compliance.',
   },
   {
     date: 'Vector & Editing Update',
@@ -142,7 +152,7 @@ export const HELP_MANUAL_CHAPTERS: ManualChapter[] = [
           {
             term: 'Bottom Attribute Table & Status Bar',
             detail:
-              'View -> Attribute Table opens the sortable attribute table for the active vector layer. The bottom status strip shows live cursor coordinates in the active CRS, live 3DEP/DEM elevation, zoom level, map scale denominator, and active EPSG code.',
+              'View -> Attribute Table opens the sortable attribute table for the active vector layer. The bottom status strip shows live cursor coordinates in the active CRS, live DEM elevation (shown only when an elevation grid layer is loaded in the project), zoom level, map scale denominator, and active EPSG code.',
           },
         ],
       },
@@ -226,14 +236,14 @@ export const HELP_MANUAL_CHAPTERS: ManualChapter[] = [
           'Stream live topographic, elevation, satellite, and label overlay layers from USGS National Map, Google, and OpenStreetMap.',
         bulletPoints: [
           {
-            term: 'Included Basemaps',
+            term: 'Included Basemaps & Transparent Overlays',
             detail:
-              'USGS US Topo, USGS Imagery Topo Hybrid, USGS 3DEP Shaded Relief, USGS 3DEP 1m Elevation WMS (live bare-earth hillshade), Google Imagery (Satellite), Google Hybrid (Imagery + Labels), Google Labels (transparent overlay), USGS NAIP Orthoimagery, and OpenStreetMap Standard.',
+              'USGS US Topo, USGS Imagery Topo Hybrid, USGS Contours (ft) — Transparent Overlay (live National Map WMS PNG contours in feet with 100-ft, 50-ft, and 1:24k US Topo scales plus Inspector label/index presets), USGS 3DEP Shaded Relief, USGS Hillshade Multidirectional (XYZ 3DEP bare-earth multidirectional hillshade up to 1-meter LiDAR detail), Google Imagery (Satellite), Google Hybrid (Imagery + Labels), Google Labels (transparent overlay), USGS NAIP Orthoimagery, and OpenStreetMap Standard.',
           },
           {
             term: 'Automatic Blurry-Tile Recovery',
             detail:
-              'Google tile requests are sharded across mt0–mt3 to prevent rate-limit drops, and failed/stalled tiles retry automatically with cache-busting. For dynamic USGS 3DEP 1m WMS layers, TopoPress GIS inspects returned high-zoom tiles (z15+) for silent server-side fallbacks to coarse 10m/30m overviews and automatically re-fetches crisp 1m LiDAR tiles while keeping a prioritized WMS queue.',
+              'Google tile requests are sharded across mt0–mt3 to prevent rate-limit drops, and failed/stalled tiles retry automatically with cache-busting. For dynamic USGS 3DEP ImageServer tile layers (including USGS Hillshade Multidirectional), TopoPress GIS inspects returned high-zoom tiles (z15+) for silent server-side fallbacks to coarse 10m/30m overviews and automatically re-fetches crisp 1m LiDAR tiles while keeping a prioritized request queue.',
           },
           {
             term: 'Custom XYZ / WMS / WMTS Layers',
@@ -424,7 +434,7 @@ export const HELP_MANUAL_CHAPTERS: ManualChapter[] = [
           {
             term: '3DEP & DEM Contours (Ctrl+Shift+C)',
             detail:
-              'Extract smoothed vector contour lines with Index/Intermediate styling and elevation labels from either a loaded DEM layer or live USGS 3DEP elevation data over a custom bounding box.',
+              'Extract smooth, non-crossing vector contour lines (up to 5,000 exact levels) from loaded DEM layers or live USGS 3DEP 1m bare-earth DEM data over a viewport, drawn box, or crop polygon using Monotone Bicubic (PCHIP) Surface Refinement, CONREC 4-Triangle Marching Triangles, and Elevation-Band Streaming with a live progress bar and Cancel button. Defaults to a 5 ft contour interval, 5 ft custom DEM sampling resolution, Intermediate RGB(153,153,153) / Index RGB(101,101,101) colors, 25% Douglas-Peucker simplification with Topology-Safe Highwall Guard, and discarding closed contour loops shorter than 15 ft. Multi-LOD 2D canvas rendering keeps 1,500+ acre 1 ft contour layers smooth during pan/zoom.',
           },
           {
             term: 'Interactive Elevation Profile (L)',
@@ -894,14 +904,14 @@ export const HELP_MANUAL_CHAPTERS: ManualChapter[] = [
               'Choose Custom Resolution (Ground Sample Distance or Pixel Dimensions) up to the JPEG format maximum (65,500 px per axis using streaming strip/tiled encoding). Outputs a paired .jpg and .jgw affine world file plus .prj projection file that aligns accurately in Global Mapper, Civil 3D, AutoCAD, and QGIS.',
           },
           {
-            term: 'Uncapped MBTiles 1.3 Archives (.mbtiles)',
+            term: 'Verified Uncapped MBTiles 1.3 Archives (.mbtiles)',
             detail:
-              'Export multi-zoom SQLite tile pyramids across the full MBTiles 1.3 Web Mercator zoom range (z0–z22) with no 600-tile cap. Uses 6×6 chunked tile preloading, batched SQLite transactions, live estimated file size readouts, and an active Cancel Export button.',
+              'Export multi-zoom SQLite tile pyramids across the full MBTiles 1.3 Web Mercator zoom range (z0–z22) with no 600-tile cap. Every underlying XYZ, dynamic 3DEP ImageServer (USGS Hillshade Multidirectional), WMS, and local MBTiles source tile is strictly awaited, decoded, pinned against cache eviction, and retried (including 1m blurry-tile quality self-healing and parent-zoom fallback on 404s) so multi-layer composites never pack blank or blurry uncached tiles. Includes adaptive 4×4 chunks for dynamic ImageServer/WMS layers, exact crop-polygon tile skipping, over-zoom basemap detection with one-click native zoom matching, live packed-MB / verified-tile / speed / ETA readouts, active Cancel Export, and optional automatic ~480 MB multi-part .mbtiles splitting for >750 MB browser exports.',
           },
           {
             term: 'Vector, CAD & 3D Exports',
             detail:
-              'Export GeoJSON, KML/KMZ, GeoPackage (.gpkg), AutoCAD DXF (.dxf with 3D elevations), 32-bit Float GeoTIFF (.tif), ESRI ASCII Grid (.asc), and I3S Scene Layer Package (.slpk).',
+              'Export GeoJSON, KML/KMZ, GeoPackage (.gpkg), streaming chunked AutoCAD R12 DXF (.dxf with live progress bar, multi-million-vertex large-area support, 3D elevations, contour elevation labels off by default for both Export Dialog and quick DXF export with an optional toggle to turn them on, and strict <=31-character CAD layer names verified for Autodesk DWG TrueView, AutoCAD, Civil 3D, and Carlson), 32-bit Float GeoTIFF (.tif), ESRI ASCII Grid (.asc), and I3S Scene Layer Package (.slpk).',
           },
         ],
       },

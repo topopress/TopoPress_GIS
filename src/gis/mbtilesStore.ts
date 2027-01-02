@@ -345,6 +345,46 @@ export function requestLocalMBTile(
   return entry;
 }
 
+/**
+ * Strictly preload and await decoding of a single tile from an open local MBTiles archive.
+ * Used during MBTiles export so composited local MBTiles layers never render blank frames.
+ */
+export function preloadLocalMBTile(
+  archiveId: string,
+  z: number,
+  x: number,
+  y: number
+): Promise<'loaded' | 'missing'> {
+  const existing = getLocalMBTileCached(archiveId, z, x, y);
+  if (existing && existing.status !== 'loading') {
+    return Promise.resolve(existing.status);
+  }
+  return new Promise((resolve) => {
+    let settled = false;
+    let pollTimer: number | null = null;
+    const finish = (status: 'loaded' | 'missing') => {
+      if (settled) return;
+      settled = true;
+      if (pollTimer !== null) window.clearInterval(pollTimer);
+      resolve(status);
+    };
+    const check = () => {
+      const cur = getLocalMBTileCached(archiveId, z, x, y);
+      if (!cur || cur.status === 'missing') {
+        finish('missing');
+      } else if (cur.status === 'loaded') {
+        finish('loaded');
+      }
+    };
+    const entry = requestLocalMBTile(archiveId, z, x, y, check);
+    if (entry.status !== 'loading') {
+      finish(entry.status);
+      return;
+    }
+    pollTimer = window.setInterval(check, 40);
+  });
+}
+
 /** Close and free the SQLite database & cached tiles when an MBTiles layer is removed */
 export function releaseLocalMBTilesArchive(archiveId: string): void {
   const archive = archiveRegistry.get(archiveId);

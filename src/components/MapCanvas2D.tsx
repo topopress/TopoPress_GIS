@@ -51,7 +51,7 @@ interface MapCanvas2DProps {
   contourBBoxPreview: BBox | null;
   canvasExportRef: React.MutableRefObject<HTMLCanvasElement | null>;
   onCenterZoomChange: (center: LonLat, zoom: number) => void;
-  onCursorMove: (coord: LonLat, elevationM: number) => void;
+  onCursorMove: (coord: LonLat, elevationM: number | null) => void;
   onSelectFeatures: (ids: string[], layerId?: string) => void;
   onAddFeature: (layerId: string, feature: GeoFeature) => void;
   onStartVertexEdit?: () => void;
@@ -204,15 +204,37 @@ export const MapCanvas2D: React.FC<MapCanvas2DProps> = ({
     return screenToLonLat(sx2, sy2, vp);
   };
 
-  // Find nearest vertex across visible vector layers for snapping
+  // Find nearest vertex across visible vector layers for snapping (only when an editing/drawing tool needs snapping)
   const findSnapCoordinate = useCallback(
     (rawScreenX: number, rawScreenY: number, rawLonLat: LonLat): { coord: LonLat; snapped: LonLat | null } => {
-      if (!snapEnabled) return { coord: rawLonLat, snapped: null };
+      const toolNeedsSnap =
+        activeTool.startsWith('draw') ||
+        activeTool.startsWith('measure') ||
+        activeTool === 'edit-vertex' ||
+        activeTool === 'elevation-profile';
+      if (!snapEnabled || !toolNeedsSnap) return { coord: rawLonLat, snapped: null };
+
       let bestDist = snapTolerancePx;
       let bestPt: LonLat | null = null;
+      const vpBBox = getViewportBBox(vp);
 
       for (const l of layers) {
-        if (!l.visible || l.kind !== 'vector' || !l.features) continue;
+        if (!l.visible || l.kind !== 'vector' || !l.features || l.features.length === 0) continue;
+        // Skip dense contour layers during vertex snapping so hovering stays 60 FPS
+        if (l.features.length > 120 && l.features[0]?.properties?.contour_type !== undefined) {
+          continue;
+        }
+        if (l.bounds) {
+          const b = l.bounds;
+          if (
+            b.maxLon < vpBBox.minLon ||
+            b.minLon > vpBBox.maxLon ||
+            b.maxLat < vpBBox.minLat ||
+            b.minLat > vpBBox.maxLat
+          ) {
+            continue;
+          }
+        }
         for (const f of l.features) {
           const verts: LonLat[] =
             f.geometry.type === 'Point'
@@ -232,10 +254,9 @@ export const MapCanvas2D: React.FC<MapCanvas2DProps> = ({
       }
 
       if (bestPt) return { coord: bestPt, snapped: bestPt };
-      // Subtle grid snap (0.0005° grid) when close
       return { coord: rawLonLat, snapped: null };
     },
-    [layers, snapEnabled, snapTolerancePx, vp]
+    [activeTool, layers, snapEnabled, snapTolerancePx, vp]
   );
 
   // Hit test vector feature near screen click
@@ -297,10 +318,13 @@ export const MapCanvas2D: React.FC<MapCanvas2DProps> = ({
     if (!canvas) return;
     canvasExportRef.current = canvas;
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
-    canvas.width = Math.floor(size.width * dpr);
-    canvas.height = Math.floor(size.height * dpr);
+    const targetW = Math.floor(size.width * dpr);
+    const targetH = Math.floor(size.height * dpr);
+    if (canvas.width !== targetW) canvas.width = targetW;
+    if (canvas.height !== targetH) canvas.height = targetH;
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
 
     ctx.save();
     ctx.scale(dpr, dpr);
@@ -792,7 +816,10 @@ export const MapCanvas2D: React.FC<MapCanvas2DProps> = ({
       }
       if (activeLayerId) {
         const layer = layers.find((l) => l.id === activeLayerId && l.visible && l.kind === 'vector');
-        if (layer?.features) {
+        const isHugeContourLayer =
+          (layer?.features?.length ?? 0) > 500 &&
+          layer?.features?.[0]?.properties?.contour_type !== undefined;
+        if (layer?.features && !isHugeContourLayer) {
           for (const f of layer.features) targets.push({ layer, feature: f });
         }
       }
@@ -1026,8 +1053,15 @@ export const MapCanvas2D: React.FC<MapCanvas2DProps> = ({
   const handleMouseMove = (e: React.MouseEvent) => {
     const { sx, sy, lonLat } = getLocalCoords(e);
     const { coord, snapped } = findSnapCoordinate(sx, sy, lonLat);
-    setCursorLonLat(coord);
-    setSnapTarget(snapped);
+    // Only update cursorLonLat state when an active rubber-band sketch needs redrawing
+    if (sketchPts.length > 0) {
+      setCursorLonLat(coord);
+    }
+    setSnapTarget((prev) => {
+      if (prev === snapped) return prev;
+      if (prev && snapped && prev[0] === snapped[0] && prev[1] === snapped[1]) return prev;
+      return snapped;
+    });
     let cursorElev = Number.NaN;
     for (const l of layers) {
       if (l.visible && l.elevationGrid) {
@@ -1038,10 +1072,7 @@ export const MapCanvas2D: React.FC<MapCanvas2DProps> = ({
         }
       }
     }
-    onCursorMove(
-      coord,
-      Number.isFinite(cursorElev) ? cursorElev : sampleSyntheticElevationM(coord[0], coord[1])
-    );
+    onCursorMove(coord, Number.isFinite(cursorElev) ? cursorElev : null);
 
     if (panStartRef.current) {
       const dx = e.clientX - panStartRef.current.x;
@@ -1087,7 +1118,10 @@ export const MapCanvas2D: React.FC<MapCanvas2DProps> = ({
         }
       } else if (activeLayerId) {
         const layer = layers.find((l) => l.id === activeLayerId && l.visible && l.kind === 'vector');
-        if (layer?.features) {
+        const isHugeContourLayer =
+          (layer?.features?.length ?? 0) > 500 &&
+          layer?.features?.[0]?.properties?.contour_type !== undefined;
+        if (layer?.features && !isHugeContourLayer) {
           for (const f of layer.features) targets.push({ layer, feature: f });
         }
       }

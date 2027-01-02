@@ -481,9 +481,46 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                           <option value="3DEPElevation:Aspect Map">Aspect Map</option>
                           <option value="3DEPElevation:Contour Smoothed 25">Smoothed 25m Contours</option>
                           <option value="3DEPElevation:Preset 10ft Contour Interval">10ft Contour Interval</option>
+                          <option value="3DEPElevation:Preset 5ft Contour Interval">5ft Contour Interval</option>
+                          <option value="3DEPElevation:Preset 2ft Contour Interval">2ft Contour Interval</option>
                         </select>
                       </label>
                     )}
+                    {activeLayer.sourceUrl?.includes('carto.nationalmap.gov') &&
+                      activeLayer.sourceUrl?.includes('contours') && (
+                        <label className="block space-y-1">
+                          <span className="text-[11px] font-medium text-slate-600 dark:text-slate-300">
+                            USGS Contours (ft) Display Preset
+                          </span>
+                          <select
+                            value={
+                              activeLayer.wmsLayers ??
+                              '3,4,7,8,11,12,15,16,18,19,20,21,23,24,25,26'
+                            }
+                            onChange={(e) => onUpdateLayer(activeLayer.id, { wmsLayers: e.target.value })}
+                            className="w-full px-2 py-1.5 text-xs rounded bg-slate-50 dark:bg-slate-900 border border-slate-300 dark:border-slate-700 text-slate-900 dark:text-slate-100"
+                          >
+                            <option value="3,4,7,8,11,12,15,16,18,19,20,21,23,24,25,26">
+                              Feet Contours + Labels (100ft / 50ft / 1:24k)
+                            </option>
+                            <option value="2,3,4,6,7,8,10,11,12,14,15,16,18,19,20,21,23,24,25,26">
+                              Feet + Supplemental Contours + Labels
+                            </option>
+                            <option value="3,4,11,12,18,20,23,25">
+                              Feet Contours Only (No Labels)
+                            </option>
+                            <option value="4,8,12,16,20,21,25,26">
+                              Index Contours + Labels Only
+                            </option>
+                            <option value="3,4,7,8,11,12,15,16,18,19,20,21,23,24,25,26,28,29,30,31,32,33,34,35">
+                              All Scales + Labels (incl. Small-Scale National)
+                            </option>
+                          </select>
+                          <p className="text-[10.5px] text-slate-500 dark:text-slate-400 leading-snug">
+                            Transparent PNG overlay (100-ft at z10–11, 50-ft at z12–13, large-scale US Topo ft at z14+). Adjust layer opacity or blend mode in the Layers panel.
+                          </p>
+                        </label>
+                      )}
                     <label className="block space-y-1">
                       <span className="text-[11px] text-slate-500 dark:text-slate-400">
                         WMS LAYERS Parameter
